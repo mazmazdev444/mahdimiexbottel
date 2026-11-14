@@ -156,42 +156,67 @@ export interface ModelCooldownInfo {
 
 export const modelCooldowns = new Map<string, ModelCooldownInfo>();
 
+export function getCanonicalModelName(model: string): string {
+  if (model === "gemini-3.7-flash") return "gemini-3.8-flash";
+  if (model === "gemini-3.5-flash") return "gemini-3.6-flash";
+  return model;
+}
+
+export const unsupportedThinkingModels = new Set<string>();
+export const loggedThinkingModels = new Set<string>();
+
+export function resetUnsupportedThinkingModels(): void {
+  unsupportedThinkingModels.clear();
+  loggedThinkingModels.clear();
+}
+
 export function markModelCooldown(modelName: string, durationMsOrStatus?: number): void {
-  const prev = modelCooldowns.get(modelName);
+  const canonical = getCanonicalModelName(modelName);
+  const prev = modelCooldowns.get(canonical) || modelCooldowns.get(modelName);
   const consecutiveFailures = (prev?.consecutiveFailures || 0) + 1;
 
   let durationMs: number;
-  if (
-    durationMsOrStatus !== undefined &&
-    durationMsOrStatus !== 503 &&
-    durationMsOrStatus !== 504 &&
+  const isTimeoutOr503 =
+    durationMsOrStatus === 503 ||
+    durationMsOrStatus === 504 ||
+    durationMsOrStatus === undefined;
+
+  if (isTimeoutOr503) {
+    // A timeout or 503 cooldown never exceeds 300 s and does not escalate
+    durationMs = INITIAL_COOLDOWN_MS;
+  } else if (
     durationMsOrStatus !== 500 &&
     durationMsOrStatus !== 429 &&
     durationMsOrStatus !== 300000
   ) {
     durationMs = durationMsOrStatus;
   } else {
-    // Start at 5 minutes, double on consecutive failures up to 30 minutes
-    durationMs = Math.min(
-      MAX_COOLDOWN_MS,
-      INITIAL_COOLDOWN_MS * Math.pow(2, consecutiveFailures - 1)
-    );
+    // 429 quota exhaustion: retain strict 300s (5-minute) cooldown
+    durationMs = 300000;
   }
 
-  modelCooldowns.set(modelName, {
+  const entry: ModelCooldownInfo = {
     expiresAt: Date.now() + durationMs,
-    consecutiveFailures,
+    consecutiveFailures: isTimeoutOr503 ? 1 : consecutiveFailures,
     durationMs,
     logged: false,
-  });
+  };
+
+  modelCooldowns.set(canonical, entry);
+  if (canonical !== modelName) {
+    modelCooldowns.set(modelName, entry);
+  }
 }
 
 export function resetModelCooldown(modelName: string): void {
+  const canonical = getCanonicalModelName(modelName);
+  modelCooldowns.delete(canonical);
   modelCooldowns.delete(modelName);
 }
 
 export function isModelInCooldown(modelName: string): boolean {
-  const cd = modelCooldowns.get(modelName);
+  const canonical = getCanonicalModelName(modelName);
+  const cd = modelCooldowns.get(canonical) || modelCooldowns.get(modelName);
   if (!cd) return false;
   if (Date.now() >= cd.expiresAt) {
     return false;
@@ -277,7 +302,8 @@ export function getModelCandidateChain(): string[] {
   const cooling: Array<{ model: string; expiresAt: number; cd: ModelCooldownInfo }> = [];
 
   for (const m of candidatePool) {
-    const cd = modelCooldowns.get(m);
+    const canonical = getCanonicalModelName(m);
+    const cd = modelCooldowns.get(canonical) || modelCooldowns.get(m);
     if (cd && now < cd.expiresAt) {
       cooling.push({ model: m, expiresAt: cd.expiresAt, cd });
     } else {
@@ -1422,10 +1448,25 @@ async function askGeminiInternal(
         .trim();
 
     const messageStartTime = Date.now();
+    const seenCanonicalsInMessage = new Set<string>();
+    const attemptedCandidates: Array<{
+      model: string;
+      canonical: string;
+      failedWithTimeoutOr503: boolean;
+    }> = [];
 
     for (const m of modelCandidates) {
       if (modelSucceeded) break;
       if (signal?.aborted) return STOPPED_RESULT;
+
+      const canonical = getCanonicalModelName(m);
+      if (seenCanonicalsInMessage.has(canonical)) {
+        console.warn(
+          `[GEMINI SKIP] Skipping duplicate alias model ${m} (${canonical} already tried or evaluated in this message)`
+        );
+        continue;
+      }
+      seenCanonicalsInMessage.add(canonical);
 
       const elapsed = Date.now() - messageStartTime;
       const remainingBudget = GEMINI_MESSAGE_BUDGET_MS - elapsed;
@@ -1442,6 +1483,7 @@ async function askGeminiInternal(
       }
 
       activeModelName = m;
+      let candidateFailedWithTimeoutOr503 = false;
       const workingContents = JSON.parse(JSON.stringify(contents));
 
       // --- 1. First generateContent call (tools enabled, retry on 503/500 only) ---
@@ -1463,17 +1505,26 @@ async function askGeminiInternal(
         const currentKey = keyPool[currentKeyIdx % keyPool.length] || apiKey;
         const currentAi = getAiClient(currentKey);
 
+        const shouldIncludeThinkingCall1 =
+          thinkingBudget > 0 &&
+          !unsupportedThinkingModels.has(m) &&
+          !unsupportedThinkingModels.has(canonical);
+
+        const call1Config: any = {
+          systemInstruction,
+          temperature: activeTemperature,
+          tools,
+        };
+        if (shouldIncludeThinkingCall1) {
+          call1Config.thinkingConfig = {
+            thinkingBudget,
+          };
+        }
+
         const call1Params = {
           model: m,
           contents: workingContents,
-          config: {
-            systemInstruction,
-            temperature: activeTemperature,
-            tools,
-            thinkingConfig: {
-              thinkingBudget,
-            },
-          },
+          config: call1Config,
         };
 
         try {
@@ -1560,6 +1611,7 @@ async function askGeminiInternal(
             status === 504 ||
             String(err?.message || "").includes("timed out");
           if (isTimeout) {
+            candidateFailedWithTimeoutOr503 = true;
             markModelCooldown(m);
             const cd = modelCooldowns.get(m);
             const cdSec = cd ? Math.round(cd.durationMs / 1000) : 300;
@@ -1570,8 +1622,14 @@ async function askGeminiInternal(
           }
 
           // 3. If model doesn't support thinkingConfig (400), retry call 1 without thinkingConfig
-          if (status === 400) {
+          if (status === 400 && shouldIncludeThinkingCall1) {
             if (signal?.aborted) return STOPPED_RESULT;
+            if (!loggedThinkingModels.has(m) && !loggedThinkingModels.has(canonical)) {
+              loggedThinkingModels.add(m);
+              loggedThinkingModels.add(canonical);
+              const errDesc = sanitizeErrorMessage(String(err?.message || err?.statusText || "HTTP 400 Bad Request")).replace(/[\r\n]+/g, " ").trim();
+              console.warn(`[GEMINI 400] Model ${m} call 1 does not support thinkingConfig: ${errDesc}`);
+            }
             try {
               call1Res = await callGenerateContentWithAbort(
                 currentAi,
@@ -1584,8 +1642,11 @@ async function askGeminiInternal(
                     tools,
                   },
                 },
-                signal
+                signal,
+                call1Timeout
               );
+              unsupportedThinkingModels.add(m);
+              unsupportedThinkingModels.add(canonical);
               break;
             } catch (fallbackErr: any) {
               if (signal?.aborted || fallbackErr?.name === "AbortError") {
@@ -1626,8 +1687,9 @@ async function askGeminiInternal(
             }
           }
 
-          // Server error 503 (Service Unavailable): switch immediately without retry, enter exponential cooldown
+          // Server error 503 (Service Unavailable): switch immediately without retry, enter cooldown
           if (status === 503) {
+            candidateFailedWithTimeoutOr503 = true;
             markModelCooldown(m);
             const cd = modelCooldowns.get(m);
             const cdSec = cd ? Math.round(cd.durationMs / 1000) : 300;
@@ -1664,6 +1726,11 @@ async function askGeminiInternal(
       }
 
       if (!call1Res) {
+        attemptedCandidates.push({
+          model: m,
+          canonical,
+          failedWithTimeoutOr503: candidateFailedWithTimeoutOr503,
+        });
         continue;
       }
 
@@ -1828,6 +1895,11 @@ async function askGeminiInternal(
       });
 
       // --- 3. Second generateContent call (tools passed, mode = "NONE", retry with saved results) ---
+      const shouldIncludeThinkingCall2 =
+        thinkingBudget > 0 &&
+        !unsupportedThinkingModels.has(m) &&
+        !unsupportedThinkingModels.has(canonical);
+
       const secondCallConfig: any = {
         systemInstruction,
         temperature: activeTemperature,
@@ -1837,10 +1909,12 @@ async function askGeminiInternal(
             mode: "NONE" as any,
           },
         },
-        thinkingConfig: {
-          thinkingBudget,
-        },
       };
+      if (shouldIncludeThinkingCall2) {
+        secondCallConfig.thinkingConfig = {
+          thinkingBudget,
+        };
+      }
 
       if (signal?.aborted) {
         return STOPPED_RESULT;
@@ -1954,6 +2028,7 @@ async function askGeminiInternal(
             status === 504 ||
             String(err?.message || "").includes("timed out");
           if (isTimeout) {
+            candidateFailedWithTimeoutOr503 = true;
             markModelCooldown(m);
             const cd = modelCooldowns.get(m);
             const cdSec = cd ? Math.round(cd.durationMs / 1000) : 300;
@@ -1964,8 +2039,14 @@ async function askGeminiInternal(
           }
 
           // 3. If model doesn't support thinkingConfig (400), retry call 2 without thinkingConfig
-          if (status === 400 && String(err?.message || "").toLowerCase().includes("thinking")) {
+          if (status === 400 && shouldIncludeThinkingCall2) {
             if (signal?.aborted) return STOPPED_RESULT;
+            if (!loggedThinkingModels.has(m) && !loggedThinkingModels.has(canonical)) {
+              loggedThinkingModels.add(m);
+              loggedThinkingModels.add(canonical);
+              const errDesc = sanitizeErrorMessage(String(err?.message || err?.statusText || "HTTP 400 Bad Request")).replace(/[\r\n]+/g, " ").trim();
+              console.warn(`[GEMINI 400] Model ${m} call 2 does not support thinkingConfig: ${errDesc}`);
+            }
             try {
               const fallbackConfig = {
                 systemInstruction,
@@ -1984,8 +2065,11 @@ async function askGeminiInternal(
                   contents: secondContents,
                   config: fallbackConfig,
                 },
-                signal
+                signal,
+                call2Timeout
               );
+              unsupportedThinkingModels.add(m);
+              unsupportedThinkingModels.add(canonical);
               break;
             } catch (fallbackErr: any) {
               if (signal?.aborted || fallbackErr?.name === "AbortError") {
@@ -2024,8 +2108,9 @@ async function askGeminiInternal(
             }
           }
 
-          // Server error 503 (Service Unavailable): switch immediately without retry, enter exponential cooldown
+          // Server error 503 (Service Unavailable): switch immediately without retry, enter cooldown
           if (status === 503) {
+            candidateFailedWithTimeoutOr503 = true;
             markModelCooldown(m);
             const cd = modelCooldowns.get(m);
             const cdSec = cd ? Math.round(cd.durationMs / 1000) : 300;
@@ -2061,6 +2146,11 @@ async function askGeminiInternal(
       }
 
       if (!call2Res) {
+        attemptedCandidates.push({
+          model: m,
+          canonical,
+          failedWithTimeoutOr503: candidateFailedWithTimeoutOr503,
+        });
         continue;
       }
 
@@ -2113,6 +2203,20 @@ async function askGeminiInternal(
       modelSucceeded = true;
       resetModelCooldown(m);
       break;
+    }
+
+    if (!modelSucceeded && attemptedCandidates.length > 0) {
+      const allFailedWithTimeoutOr503 = attemptedCandidates.every(
+        (c) => c.failedWithTimeoutOr503
+      );
+      if (allFailedWithTimeoutOr503) {
+        console.warn(
+          `[GEMINI OUTAGE] Every candidate failed with timeout or 503 in this message (${attemptedCandidates.map((c) => c.model).join(", ")}). Clearing cooldowns.`
+        );
+        for (const c of attemptedCandidates) {
+          resetModelCooldown(c.model);
+        }
+      }
     }
 
     if (!response) {

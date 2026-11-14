@@ -30,8 +30,12 @@ import {
   MAX_COOLDOWN_MS,
   BUDGET_EXCEEDED_MESSAGE,
   askGemini,
+  getCanonicalModelName,
+  unsupportedThinkingModels,
+  resetUnsupportedThinkingModels,
+  loggedThinkingModels,
 } from "../src/services/ai";
-import { setSetting, getSetting } from "../src/db";
+import { setSetting, getSetting, deleteSetting } from "../src/db";
 
 describe("resilience service", () => {
   describe("API key cooldown management", () => {
@@ -233,9 +237,10 @@ describe("resilience service", () => {
   });
 
   describe("Gemini Model Fallback & Cooldown Resilience (Fakes / No Network)", () => {
-    it("503 skips to next model without retry", async () => {
+    it("503 skips to next model without retry (and skips duplicate alias)", async () => {
       modelCooldowns.clear();
       setSetting("ai_model", "");
+      setSetting("gemini_api_key", "AIzaSyFakeKeyForTest123");
       const callCounts: Record<string, number> = {};
 
       setAiClientFactory((_key: string) => ({
@@ -269,18 +274,24 @@ describe("resilience service", () => {
         expect(reply).toBe("Response from fallback model");
         // Verify NO same-model retry for 503: gemini-3.8-flash called exactly once
         expect(callCounts["gemini-3.8-flash"]).toBe(1);
-        expect(callCounts["gemini-3.7-flash"]).toBe(1);
-        // Verify failing model is put in cooldown
+        // Duplicate alias gemini-3.7-flash is skipped within the same message!
+        expect(callCounts["gemini-3.7-flash"]).toBeUndefined();
+        // Fallback switches to next distinct tier candidate: gemini-3.6-flash
+        expect(callCounts["gemini-3.6-flash"]).toBe(1);
+        // Verify failing model and its alias share cooldown
         expect(isModelInCooldown("gemini-3.8-flash")).toBe(true);
+        expect(isModelInCooldown("gemini-3.7-flash")).toBe(true);
       } finally {
         resetAiClientFactory();
         modelCooldowns.clear();
+        deleteSetting("gemini_api_key");
       }
     });
 
-    it("timeout switches candidate within the new limit", async () => {
+    it("timeout switches candidate within the new limit (and skips duplicate alias)", async () => {
       modelCooldowns.clear();
       setSetting("ai_model", "");
+      setSetting("gemini_api_key", "AIzaSyFakeKeyForTest123");
       setGeminiModelTimeoutMs(150); // Test with fast timeout
       const callCounts: Record<string, number> = {};
 
@@ -315,20 +326,24 @@ describe("resilience service", () => {
         const elapsed = Date.now() - startTime;
         expect(reply).toBe("Recovered after timeout");
         expect(callCounts["gemini-3.8-flash"]).toBe(1);
-        expect(callCounts["gemini-3.7-flash"]).toBe(1);
+        expect(callCounts["gemini-3.7-flash"]).toBeUndefined();
+        expect(callCounts["gemini-3.6-flash"]).toBe(1);
         expect(elapsed).toBeGreaterThanOrEqual(140);
         expect(elapsed).toBeLessThan(3000); // Switched candidate within limit, well below 30s
         expect(isModelInCooldown("gemini-3.8-flash")).toBe(true);
+        expect(isModelInCooldown("gemini-3.7-flash")).toBe(true);
       } finally {
         resetAiClientFactory();
         resetGeminiModelTimeoutMs();
         modelCooldowns.clear();
+        deleteSetting("gemini_api_key");
       }
     });
 
     it("underlying request is cancelled with AbortSignal on timeout", async () => {
       modelCooldowns.clear();
       setSetting("ai_model", "");
+      setSetting("gemini_api_key", "AIzaSyFakeKeyForTest123");
       setGeminiModelTimeoutMs(80); // Fast timeout for testing
 
       let passedSignal: AbortSignal | undefined;
@@ -377,12 +392,14 @@ describe("resilience service", () => {
         resetAiClientFactory();
         resetGeminiModelTimeoutMs();
         modelCooldowns.clear();
+        deleteSetting("gemini_api_key");
       }
     });
 
     it("total budget across candidates returns Persian try again line when exceeded", async () => {
       modelCooldowns.clear();
       setSetting("ai_model", "");
+      setSetting("gemini_api_key", "AIzaSyFakeKeyForTest123");
       setGeminiModelTimeoutMs(70);
       setGeminiMessageBudgetMs(150); // Tight 150ms message budget
 
@@ -408,46 +425,42 @@ describe("resilience service", () => {
         resetGeminiModelTimeoutMs();
         resetGeminiMessageBudgetMs();
         modelCooldowns.clear();
+        deleteSetting("gemini_api_key");
       }
     });
 
-    it("cooldown starts at 5m, doubles on consecutive failures up to 30m, and resets on success", () => {
+    it("cooldown starts at 5m, never exceeds 300 s, and does not escalate for 503/timeout", () => {
       const model = "gemini-exp-cooldown-test";
-      modelCooldowns.delete(model);
+      resetModelCooldown(model);
 
-      // Failure 1: 5 minutes (300,000ms)
+      // Failure 1: 5 minutes (300,000ms = 300s)
       markModelCooldown(model, 503);
       let entry = modelCooldowns.get(model)!;
       expect(entry).toBeDefined();
-      expect(entry.consecutiveFailures).toBe(1);
       expect(entry.durationMs).toBe(INITIAL_COOLDOWN_MS); // 300,000 ms
       expect(isModelInCooldown(model)).toBe(true);
 
-      // Failure 2: 10 minutes (600,000ms)
+      // Failure 2: does NOT escalate, stays 300s
       markModelCooldown(model, 503);
       entry = modelCooldowns.get(model)!;
-      expect(entry.consecutiveFailures).toBe(2);
-      expect(entry.durationMs).toBe(600000);
+      expect(entry.durationMs).toBe(INITIAL_COOLDOWN_MS);
 
-      // Failure 3: 20 minutes (1,200,000ms)
+      // Failure 3: stays 300s
       markModelCooldown(model, 503);
       entry = modelCooldowns.get(model)!;
-      expect(entry.consecutiveFailures).toBe(3);
-      expect(entry.durationMs).toBe(1200000);
+      expect(entry.durationMs).toBe(INITIAL_COOLDOWN_MS);
 
-      // Failure 4: doubles to 40m but capped at 30 minutes (1,800,000ms)
+      // Failure 4: stays 300s
       markModelCooldown(model, 503);
       entry = modelCooldowns.get(model)!;
-      expect(entry.consecutiveFailures).toBe(4);
-      expect(entry.durationMs).toBe(MAX_COOLDOWN_MS); // 1,800,000 ms
+      expect(entry.durationMs).toBe(INITIAL_COOLDOWN_MS);
 
-      // Failure 5: remains capped at 30 minutes
-      markModelCooldown(model, 503);
+      // Timeouts: also capped at 300s without escalation
+      markModelCooldown(model);
       entry = modelCooldowns.get(model)!;
-      expect(entry.consecutiveFailures).toBe(5);
-      expect(entry.durationMs).toBe(MAX_COOLDOWN_MS);
+      expect(entry.durationMs).toBe(INITIAL_COOLDOWN_MS);
 
-      // Success: resets cooldown and consecutive failures
+      // Success: resets cooldown
       resetModelCooldown(model);
       expect(modelCooldowns.has(model)).toBe(false);
       expect(isModelInCooldown(model)).toBe(false);
@@ -455,12 +468,11 @@ describe("resilience service", () => {
       // Subsequent failure starts fresh at 5 minutes
       markModelCooldown(model, 503);
       entry = modelCooldowns.get(model)!;
-      expect(entry.consecutiveFailures).toBe(1);
       expect(entry.durationMs).toBe(INITIAL_COOLDOWN_MS);
-      modelCooldowns.delete(model);
+      resetModelCooldown(model);
     });
 
-    it("models in active cooldown are excluded from candidates", () => {
+    it("models in active cooldown are excluded from candidates (and alias shares cooldown)", () => {
       setSetting("ai_model", "");
       modelCooldowns.clear();
 
@@ -471,7 +483,8 @@ describe("resilience service", () => {
       markModelCooldown("gemini-3.8-flash", 503);
       const chainAfterCooldown = getModelCandidateChain();
       expect(chainAfterCooldown).not.toContain("gemini-3.8-flash");
-      expect(chainAfterCooldown[0]).toBe("gemini-3.7-flash");
+      expect(chainAfterCooldown).not.toContain("gemini-3.7-flash");
+      expect(chainAfterCooldown[0]).toBe("gemini-3.6-flash");
 
       // When cooldown is cleared, candidate is restored
       resetModelCooldown("gemini-3.8-flash");
@@ -513,10 +526,11 @@ describe("resilience service", () => {
       markModelCooldown(primary, 25000);
       const degradedChain = getModelCandidateChain();
       expect(degradedChain).not.toContain(primary);
-      expect(degradedChain[0]).toBe("gemini-3.7-flash");
+      expect(degradedChain).not.toContain("gemini-3.7-flash");
+      expect(degradedChain[0]).toBe("gemini-3.6-flash");
 
       // Cooldown expires (simulate expiration)
-      modelCooldowns.delete(primary);
+      resetModelCooldown(primary);
       const recoveredChain = getModelCandidateChain();
       expect(recoveredChain[0]).toBe(primary);
     });
@@ -625,6 +639,285 @@ describe("resilience service", () => {
       const res = pruneMultimodalHistory(singleTurn);
       expect(res.length).toBe(1);
       expect(res[0].parts.some((p: any) => p.inlineData)).toBe(true);
+    });
+  });
+
+  describe("fix(gemini): lite call-2 400 fallback and sane cooldowns", () => {
+    it("Call 1: 400 with thinkingConfig is retried once without it, succeeds, and is remembered per model", async () => {
+      resetUnsupportedThinkingModels();
+      setSetting("ai_model", "gemini-3.5-flash-lite");
+      setSetting("ai_power_level", "medium");
+      setSetting("gemini_api_key", "AIzaSyFakeKeyForTest123");
+      resetModelCooldown("gemini-3.5-flash-lite");
+
+      const attempts: any[] = [];
+      setAiClientFactory((_key: string) => ({
+        models: {
+          generateContent: async (params: any) => {
+            attempts.push(params);
+            if (params.config?.thinkingConfig) {
+              const err: any = new Error("INVALID_ARGUMENT: thinking_config not supported for model");
+              err.status = 400;
+              throw err;
+            }
+            return {
+              text: "Success from call 1 retry",
+              candidates: [
+                {
+                  content: {
+                    role: "model",
+                    parts: [{ text: "Success from call 1 retry" }],
+                  },
+                },
+              ],
+              functionCalls: [],
+            };
+          },
+        },
+      }));
+
+      try {
+        const reply1 = await askGemini(99999999, "تست کال ۱ فالبک", undefined, { isGuest: true, from: { id: 99999999 } });
+        expect(reply1).toBe("Success from call 1 retry");
+        // Verify attempt 1 had thinkingConfig and attempt 2 did NOT
+        expect(attempts.length).toBe(2);
+        expect(attempts[0].config?.thinkingConfig).toBeDefined();
+        expect(attempts[1].config?.thinkingConfig).toBeUndefined();
+
+        // Verify model is remembered in unsupportedThinkingModels
+        expect(unsupportedThinkingModels.has("gemini-3.5-flash-lite")).toBe(true);
+
+        // Subsequent request to the same model must be built WITHOUT thinkingConfig on the first try!
+        attempts.length = 0;
+        const reply2 = await askGemini(99999999, "تست کال ۱ مجدد", undefined, { isGuest: true, from: { id: 99999999 } });
+        expect(reply2).toBe("Success from call 1 retry");
+        expect(attempts.length).toBe(1);
+        expect(attempts[0].config?.thinkingConfig).toBeUndefined();
+      } finally {
+        resetAiClientFactory();
+        resetUnsupportedThinkingModels();
+        resetModelCooldown("gemini-3.5-flash-lite");
+        setSetting("ai_model", "");
+        deleteSetting("ai_power_level");
+        deleteSetting("gemini_api_key");
+      }
+    });
+
+    it("Call 2: 400 for gemini-3.5-flash-lite retries once without thinkingConfig, succeeds, and is remembered", async () => {
+      resetUnsupportedThinkingModels();
+      setSetting("ai_model", "gemini-3.5-flash-lite");
+      setSetting("ai_power_level", "high");
+      setSetting("gemini_api_key", "AIzaSyFakeKeyForTest123");
+      resetModelCooldown("gemini-3.5-flash-lite");
+
+      let call1Count = 0;
+      let call2Attempts: any[] = [];
+
+      setAiClientFactory((_key: string) => ({
+        models: {
+          generateContent: async (params: any) => {
+            const hasToolConfig = params.config?.toolConfig?.functionCallingConfig?.mode === "NONE";
+            if (!hasToolConfig) {
+              // Call 1: returns a tool call to trigger Call 2
+              call1Count++;
+              return {
+                text: "",
+                candidates: [
+                  {
+                    content: {
+                      role: "model",
+                      parts: [
+                        {
+                          functionCall: {
+                            name: "get_current_time",
+                            args: {},
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+                functionCalls: [
+                  {
+                    name: "get_current_time",
+                    args: {},
+                  },
+                ],
+              };
+            } else {
+              // Call 2
+              call2Attempts.push(params);
+              if (params.config?.thinkingConfig) {
+                // Return 400 WITHOUT the word "thinking" in error text (simulating gemini-3.5-flash-lite)
+                const err: any = new Error("400 Bad Request: INVALID_ARGUMENT");
+                err.status = 400;
+                throw err;
+              }
+              return {
+                text: "Success after tool execution on call 2",
+                candidates: [
+                  {
+                    content: {
+                      role: "model",
+                      parts: [{ text: "Success after tool execution on call 2" }],
+                    },
+                  },
+                ],
+                functionCalls: [],
+              };
+            }
+          },
+        },
+      }));
+
+      try {
+        const reply = await askGemini(99999999, "ساعت چنده؟", undefined, { isGuest: true, from: { id: 99999999 } });
+        expect(reply).toBe("Success after tool execution on call 2");
+        expect(call1Count).toBe(1);
+        expect(call2Attempts.length).toBe(2);
+        // First Call 2 attempt had thinkingConfig and mode NONE
+        expect(call2Attempts[0].config?.thinkingConfig).toBeDefined();
+        expect(call2Attempts[0].config?.toolConfig?.functionCallingConfig?.mode).toBe("NONE");
+        // Second Call 2 attempt (fallback retry) had NO thinkingConfig and mode NONE
+        expect(call2Attempts[1].config?.thinkingConfig).toBeUndefined();
+        expect(call2Attempts[1].config?.toolConfig?.functionCallingConfig?.mode).toBe("NONE");
+
+        // Verify model is remembered in unsupportedThinkingModels
+        expect(unsupportedThinkingModels.has("gemini-3.5-flash-lite")).toBe(true);
+
+        // Next turn: Call 2 must NOT have thinkingConfig from the start
+        call2Attempts = [];
+        const replyNext = await askGemini(99999999, "ساعت چنده الان؟", undefined, { isGuest: true, from: { id: 99999999 } });
+        expect(replyNext).toBe("Success after tool execution on call 2");
+        expect(call2Attempts.length).toBe(1);
+        expect(call2Attempts[0].config?.thinkingConfig).toBeUndefined();
+      } finally {
+        resetAiClientFactory();
+        resetUnsupportedThinkingModels();
+        resetModelCooldown("gemini-3.5-flash-lite");
+        setSetting("ai_model", "");
+        deleteSetting("ai_power_level");
+        deleteSetting("gemini_api_key");
+      }
+    });
+
+    it("Cooldown caps and non-escalation: timeout and 503 cooldown never exceeds 300s and does not escalate", () => {
+      const model = "gemini-test-cap-model";
+      resetModelCooldown(model);
+
+      for (let i = 1; i <= 5; i++) {
+        markModelCooldown(model, 503);
+        const cd = modelCooldowns.get(model)!;
+        expect(cd.durationMs).toBe(300000); // exactly 300s
+        expect(cd.durationMs).toBeLessThanOrEqual(300000);
+      }
+
+      // Timeout also never exceeds 300s and does not escalate
+      resetModelCooldown(model);
+      for (let i = 1; i <= 5; i++) {
+        markModelCooldown(model, 504);
+        const cd = modelCooldowns.get(model)!;
+        expect(cd.durationMs).toBe(300000);
+        expect(cd.durationMs).toBeLessThanOrEqual(300000);
+      }
+
+      // Default timeout (undefined status)
+      resetModelCooldown(model);
+      markModelCooldown(model);
+      expect(modelCooldowns.get(model)!.durationMs).toBe(300000);
+
+      resetModelCooldown(model);
+    });
+
+    it("No cooldown when ALL candidates fail with timeout or 503 within the same message", async () => {
+      modelCooldowns.clear();
+      setSetting("ai_model", "");
+      setSetting("gemini_api_key", "AIzaSyFakeKeyForTest123");
+
+      setAiClientFactory((_key: string) => ({
+        models: {
+          generateContent: async (_params: any) => {
+            const err: any = new Error("503 Service Unavailable");
+            err.status = 503;
+            throw err;
+          },
+        },
+      }));
+
+      try {
+        const reply = await askGemini(99999999, "تست قطعی کامل سرورها", undefined, { isGuest: true, from: { id: 99999999 } });
+        expect(reply).toContain("سرور هوش مصنوعی در حال حاضر شلوغ است");
+
+        // Because EVERY candidate failed with 503, no cooldown must be applied to any model!
+        expect(isModelInCooldown("gemini-3.8-flash")).toBe(false);
+        expect(isModelInCooldown("gemini-3.7-flash")).toBe(false);
+        expect(isModelInCooldown("gemini-3.6-flash")).toBe(false);
+        expect(isModelInCooldown("gemini-3.5-flash")).toBe(false);
+      } finally {
+        resetAiClientFactory();
+        modelCooldowns.clear();
+        deleteSetting("gemini_api_key");
+      }
+    });
+
+    it("Alias models share one cooldown and skip duplicate alias within a message", async () => {
+      modelCooldowns.clear();
+      setSetting("ai_model", "");
+      setSetting("gemini_api_key", "AIzaSyFakeKeyForTest123");
+
+      // 1. Direct shared cooldown verification
+      markModelCooldown("gemini-3.8-flash", 503);
+      expect(isModelInCooldown("gemini-3.8-flash")).toBe(true);
+      expect(isModelInCooldown("gemini-3.7-flash")).toBe(true); // shared!
+
+      resetModelCooldown("gemini-3.7-flash");
+      expect(isModelInCooldown("gemini-3.8-flash")).toBe(false);
+      expect(isModelInCooldown("gemini-3.7-flash")).toBe(false);
+
+      markModelCooldown("gemini-3.5-flash", 503);
+      expect(isModelInCooldown("gemini-3.6-flash")).toBe(true); // shared!
+      expect(isModelInCooldown("gemini-3.5-flash")).toBe(true);
+      resetModelCooldown("gemini-3.6-flash");
+
+      // 2. Duplicate alias is skipped within a message
+      const calledModels: string[] = [];
+      setAiClientFactory((_key: string) => ({
+        models: {
+          generateContent: async (params: any) => {
+            calledModels.push(params.model);
+            if (params.model === "gemini-3.8-flash") {
+              const err: any = new Error("429 Resource has been exhausted");
+              err.status = 429;
+              throw err;
+            }
+            return {
+              text: "Success from 3.6 fallback",
+              candidates: [
+                {
+                  content: {
+                    role: "model",
+                    parts: [{ text: "Success from 3.6 fallback" }],
+                  },
+                },
+              ],
+              functionCalls: [],
+            };
+          },
+        },
+      }));
+
+      try {
+        const reply = await askGemini(99999999, "تست اسکیپ الیاس", undefined, { isGuest: true, from: { id: 99999999 } });
+        expect(reply).toBe("Success from 3.6 fallback");
+        expect(calledModels).toContain("gemini-3.8-flash");
+        // gemini-3.7-flash MUST be skipped within this message as duplicate alias of 3.8
+        expect(calledModels).not.toContain("gemini-3.7-flash");
+        expect(calledModels).toContain("gemini-3.6-flash");
+      } finally {
+        resetAiClientFactory();
+        modelCooldowns.clear();
+        deleteSetting("gemini_api_key");
+      }
     });
   });
 });

@@ -20,7 +20,7 @@ import {
   LEAK_PROHIBITED_PHRASES,
 } from "../src/services/ai";
 import { purifySearchQuery } from "../src/services/webSearch";
-import { matchModelName } from "../src/index";
+import { matchModelName } from "../src/handlers/ai";
 import { extractMusicQuery, resolveSpotifyTrack } from "../src/services/musicService";
 import { isMediaUrl, storeMediaUrl, getMediaUrl } from "../src/services/mediaDownloader";
 import { markdownToTelegramHtml, createCopyMarkdownKeyboard, shouldAttachCopyButton, getConditionalCopyKeyboard } from "../src/utils/formatter";
@@ -236,20 +236,48 @@ describe("ai service helpers", () => {
 
   describe("resolveSpotifyTrack (exact metadata extraction)", () => {
     it("should resolve real Spotify track title and artist accurately", async () => {
-      const info = await resolveSpotifyTrack("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT");
-      expect(info).not.toBeNull();
-      if (info) {
-        expect(info.title.toLowerCase()).toContain("never gonna give you up");
-        expect(info.artist.toLowerCase()).toContain("rick astley");
-        expect(info.searchQuery.toLowerCase()).toContain("rick astley");
-        expect(info.searchQuery.toLowerCase()).toContain("never gonna give you up");
+      const originalFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = (async (input: any, init?: any) => {
+          const url = String(input);
+          if (url.includes("spotify.com")) {
+            return new Response(
+              `<meta property="og:title" content="Never Gonna Give You Up"><meta property="og:description" content="Rick Astley · Song · 1987">`,
+              { status: 200, headers: { "Content-Type": "text/html" } }
+            );
+          }
+          return originalFetch(input, init);
+        }) as any;
+
+        const info = await resolveSpotifyTrack("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT");
+        expect(info).not.toBeNull();
+        if (info) {
+          expect(info.title.toLowerCase()).toContain("never gonna give you up");
+          expect(info.artist.toLowerCase()).toContain("rick astley");
+          expect(info.searchQuery.toLowerCase()).toContain("rick astley");
+          expect(info.searchQuery.toLowerCase()).toContain("never gonna give you up");
+        }
+      } finally {
+        globalThis.fetch = originalFetch;
       }
     });
 
     it("should handle invalid or unresolvable URLs gracefully without throwing", async () => {
-      const info = await resolveSpotifyTrack("https://open.spotify.com/track/invalidTrackId999999");
-      // Should either return null or handle without throwing error
-      expect(info === null || typeof info === "object").toBe(true);
+      const originalFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = (async (input: any, init?: any) => {
+          const url = String(input);
+          if (url.includes("spotify.com")) {
+            return new Response("Not Found", { status: 404 });
+          }
+          return originalFetch(input, init);
+        }) as any;
+
+        const info = await resolveSpotifyTrack("https://open.spotify.com/track/invalidTrackId999999");
+        expect(info === null || typeof info === "object").toBe(true);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
     }, 15000);
   });
 
