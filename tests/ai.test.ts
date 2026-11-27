@@ -563,5 +563,23 @@ describe("ai service helpers", () => {
       expect(MAZMAZ_ADMIN_PERSONA).toContain("# Persona (admin)");
       expect(MAZMAZ_ADMIN_PERSONA).not.toMatch(/^# Persona$/m);
     });
+
+    it("both prompts should contain '# Fun and emoticons', user prompt should contain httpx example, and admin prompt should exclude user-only examples", () => {
+      expect(userPrompt).toContain("# Fun and emoticons");
+      expect(adminPrompt).toContain("# Fun and emoticons");
+      expect(adminPrompt).toContain("(the emoticon rule in the shared section applies)");
+      expect(adminPrompt).not.toContain("(one now and then is fine)");
+
+      const example403 = "User: «ارور 403 یعنی چی؟»  Mazmaz: «یعنی سرور فهمید چی میخوای ولی اجازه نمیده. معمولاً توکن یا API Key اشتباهه، یا اکانتت به اون بخش دسترسی نداره.»";
+      const exampleHttpx = "User: «اسم اون کتابخونه async پایتون چی بود، پایتونیک؟»  Mazmaz: «پایتونیک رو خودت ساختی :)) منظورت httpx یا aiohttpـه. سادهاش httpx، برای کار سنگین aiohttp.»";
+
+      expect(userPrompt).toContain(example403);
+      expect(userPrompt).toContain(exampleHttpx);
+      expect(userPrompt).toContain("httpx");
+
+      expect(adminPrompt).not.toContain(example403);
+      expect(adminPrompt).not.toContain(exampleHttpx);
+      expect(adminPrompt).not.toContain("httpx");
+    });
   });
 });
