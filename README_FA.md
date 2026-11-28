@@ -16,7 +16,7 @@
 [![Framework](https://img.shields.io/badge/Framework-grammY%20v1.34+-2ea44f?logo=telegram)](https://grammy.dev/)
 [![Database](https://img.shields.io/badge/Database-SQLite%20(bun:sqlite)-003B57?logo=sqlite)](https://bun.sh/docs/api/sqlite)
 [![AI Engine](https://img.shields.io/badge/AI%20Engine-Google%20Gemini%20API-4285F4?logo=google)](https://ai.google.dev/)
-[![Tests](https://img.shields.io/badge/Tests-309%20Passed-brightgreen)](https://bun.sh/docs/cli/test)
+[![Tests](https://img.shields.io/badge/Tests-323%20Passed-brightgreen)](https://bun.sh/docs/cli/test)
 
 </div>
 
@@ -33,7 +33,7 @@
 ### 🧠 ۱. هوش مصنوعی پیشرفته و مکالمه هوشمند (Multimodal AI)
 - **پشتیبانی از مدل‌های سریع Gemini:** بهره‌گیری پیش‌فرض از مدل‌های سری Flash گوگل برای پاسخ‌دهی آنی و باکیفیت به زبان فارسی و انگلیسی.
 - **تفکیک پرسونا و سیاست ایموتیکون ایمن (RTL/HTML-Safe):** جداسازی پرسونای کاربر عادی و ادمین با لحن محاوره‌ای فارسی، ممنوعیت ایموجی‌های گرافیکی و کاراکترهای مخرب در HTML/RTL و محدودیت استفاده به حداکثر یک ایموتیکون متنی مجاز (`:))`، `XD`، `:|`) صرفاً در گپ‌های خودمانی.
-- **استریم زنده پاسخ‌ها (Live Streaming):** نمایش زنده و پیوسته پاسخ‌ها در چت‌های خصوصی جهت تعامل آنی و روان کاربر.
+- **استریم زنده و نشانگر هوشمند Thinking با پشتیبانی از `sendMessageDraft`:** نمایش زنده پاسخ‌ها همراه با تایمر یکنواخت `Thinking... Xs`، حفظ وضعیت `typing`، استفاده از پیش‌نویس نیتیو `sendMessageDraft` در پی‌وی (با فال‌بک خودکار به پیام موقت)، ترازکننده LIFO تگ‌های HTML و بخش‌بندی ایمن ۴۰۹۶ کاراکتری.
 - **تحلیل چندرسانه‌ای تصویر (Vision):** امکان ارسال تصاویر مستقیم یا ریپلای روی عکس‌ها جهت تحلیل، استخراج متن، شناسایی اشیاء و توضیح محتوا.
 - **درک عمیق کانتکست تلگرام:** شناسایی خودکار پیام‌های ریپلای‌شده، نقل‌قول‌ها (Quote)، فورواردها از کانال‌ها و گروه‌ها، و ایموجی استیکرها.
 - **سیستم کلمه بیدارباش (Wake-Word):** پاسخ‌دهی به خطاب مستقیم در گروه («مزمز»، منشن رسمی یا ریپلای روی ربات) و سکوت هوشمند در مکالمات غیرمرتبط اعضای گروه.

@@ -1,3 +1,5 @@
+import { InlineKeyboard } from "grammy";
+
 function extractBalancedBraces(str: string, startIndex: number): { content: string; endIndex: number } | null {
   if (str[startIndex] !== "{") return null;
   let depth = 0;
@@ -95,6 +97,114 @@ export function cleanLatexToUnicode(raw: string): string {
   return m.trim();
 }
 
+const TELEGRAM_TAG_TOKEN_REGEX =
+  /<(\/?)(b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote|a|tg-emoji)(\s+[^>]*)?>/gi;
+
+/**
+ * Enforces strictly valid LIFO nesting of Telegram HTML tags:
+ * - Drops stray closing tags with no matching open tag.
+ * - Flattens nested `<blockquote>` tags (unsupported by Telegram).
+ * - Resolves crossing tags (`<b><i>x</b>y</i>` -> `<b><i>x</i></b><i>y</i>`).
+ * - Closes any remaining open tags in reverse (LIFO) order at the end.
+ */
+export function balanceTelegramHtmlTags(html: string): string {
+  if (!html) return "";
+
+  const stack: Array<{ tag: string; openTag: string; closeTag: string }> = [];
+  let skippedBlockquotes = 0;
+  let result = "";
+  let lastIndex = 0;
+
+  TELEGRAM_TAG_TOKEN_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = TELEGRAM_TAG_TOKEN_REGEX.exec(html)) !== null) {
+    result += html.slice(lastIndex, match.index);
+    lastIndex = TELEGRAM_TAG_TOKEN_REGEX.lastIndex;
+
+    const isClosing = match[1] === "/";
+    const tag = match[2].toLowerCase();
+    const attrs = match[3] || "";
+
+    if (!isClosing) {
+      if (tag === "blockquote" && stack.some((item) => item.tag === "blockquote")) {
+        skippedBlockquotes++;
+        continue;
+      }
+      const openTag = attrs ? `<${tag}${attrs}>` : `<${tag}>`;
+      stack.push({ tag, openTag, closeTag: `</${tag}>` });
+      result += openTag;
+      continue;
+    }
+
+    if (tag === "blockquote" && skippedBlockquotes > 0) {
+      skippedBlockquotes--;
+      continue;
+    }
+
+    let foundIdx = -1;
+    for (let i = stack.length - 1; i >= 0; i--) {
+      if (stack[i].tag === tag) {
+        foundIdx = i;
+        break;
+      }
+    }
+
+    // Stray closing tag: ignore so Telegram parser never sees unexpected end tag
+    if (foundIdx === -1) {
+      continue;
+    }
+
+    // Close any inner tags opened after `foundIdx`, emit `</tag>`, then reopen them
+    const reopened: Array<{ tag: string; openTag: string; closeTag: string }> = [];
+    while (stack.length - 1 > foundIdx) {
+      const inner = stack.pop()!;
+      result += inner.closeTag;
+      reopened.push(inner);
+    }
+
+    const target = stack.pop()!;
+    result += target.closeTag;
+
+    for (let i = reopened.length - 1; i >= 0; i--) {
+      const inner = reopened[i];
+      result += inner.openTag;
+      stack.push(inner);
+    }
+  }
+
+  result += html.slice(lastIndex);
+
+  while (stack.length > 0) {
+    const remaining = stack.pop()!;
+    result += remaining.closeTag;
+  }
+
+  // Prune empty inline pairs created during crossing-tag recovery (preserve pre/code/a)
+  return result.replace(/<(b|strong|i|em|u|ins|s|strike|del|tg-spoiler)><\/\1>/gi, "");
+}
+
+/**
+ * Strips Telegram HTML tags and unescapes standard HTML entities for readable plain-text fallback.
+ */
+export function stripHtmlForPlainFallback(html: string): string {
+  if (!html) return "";
+  let text = html;
+  text = text.replace(/<a\s+(?:[^>]*?\s+)?href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, (_m, href, label) => {
+    const cleanLabel = String(label || "").replace(/<[^>]+>/g, "").trim();
+    if (!cleanLabel || cleanLabel === href) return href;
+    return `${cleanLabel} (${href})`;
+  });
+  text = text.replace(/<\/?(?:b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote|tg-emoji)(?:\s+[^>]*)?>/gi, "");
+  text = text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+  return text.trim();
+}
+
 /**
  * Converts standard Markdown into valid, Telegram-compliant HTML.
  * Handles escaping of special characters, headers, bold, italics, links,
@@ -141,8 +251,8 @@ export function markdownToTelegramHtml(markdown: string): string {
     }
   );
 
-  // 2. Extract inline code
-  formatted = formatted.replace(/`([^`\n]+)`/g, (_, code) => {
+  // 2. Extract inline code (double-backtick spans first, then single-backtick spans)
+  const storeInlineCode = (code: string): string => {
     const escaped = code
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
@@ -150,7 +260,9 @@ export function markdownToTelegramHtml(markdown: string): string {
     const index = inlineCodes.length;
     inlineCodes.push(`<code>${escaped}</code>`);
     return `§§§IC${index}§§§`;
-  });
+  };
+  formatted = formatted.replace(/``((?:[^`\n]|`(?!`))+)``/g, (_, code) => storeInlineCode(code.trim()));
+  formatted = formatted.replace(/`([^`\n]+)`/g, (_, code) => storeInlineCode(code));
 
   // 2.1 Convert display LaTeX math ($$...$$ or \[...\]) outside code blocks into clean fenced code blocks
   formatted = formatted.replace(/(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])/g, (_, m1, m2) => {
@@ -168,13 +280,7 @@ export function markdownToTelegramHtml(markdown: string): string {
   // 2.2 Convert inline LaTeX math (\(...\) or $formula$) outside code blocks into clean inline code
   formatted = formatted.replace(/\\\(([\s\S]+?)\\\)/g, (_, math) => {
     const cleaned = cleanLatexToUnicode(math);
-    const escaped = cleaned
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-    const index = inlineCodes.length;
-    inlineCodes.push(`<code>${escaped}</code>`);
-    return `§§§IC${index}§§§`;
+    return storeInlineCode(cleaned);
   });
 
   // Convert inline $formula$ where formula contains mathematical symbols (ignoring currency like $100 or $5.50)
@@ -184,13 +290,7 @@ export function markdownToTelegramHtml(markdown: string): string {
     }
     if (/[=+\-*/^\\_±√∫≤≥≠≈→⟹π∑∞α-ωA-Za-z]/.test(math)) {
       const cleaned = cleanLatexToUnicode(math);
-      const escaped = cleaned
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
-      const index = inlineCodes.length;
-      inlineCodes.push(`<code>${escaped}</code>`);
-      return `§§§IC${index}§§§`;
+      return storeInlineCode(cleaned);
     }
     return match;
   });
@@ -212,6 +312,20 @@ export function markdownToTelegramHtml(markdown: string): string {
     .replace(/&(?!([a-zA-Z0-9]+|#\d+|#x[0-9a-fA-F]+);)/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
+
+  // 3.1 Protect URLs in Markdown links and bare URLs before emphasis passes (*, _)
+  const protectedUrls: string[] = [];
+  formatted = formatted.replace(/\[([^\]]+)\]\((https?:\/\/[^\s\)]+)\)/g, (_m, label, url) => {
+    const safeUrl = url.replace(/"/g, "%22");
+    const idx = protectedUrls.length;
+    protectedUrls.push(safeUrl);
+    return `[${label}](§§§URL${idx}§§§)`;
+  });
+  formatted = formatted.replace(/(?<!\()https?:\/\/[^\s<>"'\)\]]*[^\s<>"'\)\]\.,!?;:]/g, (url) => {
+    const idx = protectedUrls.length;
+    protectedUrls.push(url);
+    return `§§§URL${idx}§§§`;
+  });
 
   // 4. Spoilers: ||text|| -> <tg-spoiler>text</tg-spoiler>
   formatted = formatted.replace(/\|\|([\s\S]+?)\|\|/g, "<tg-spoiler>$1</tg-spoiler>");
@@ -249,42 +363,51 @@ export function markdownToTelegramHtml(markdown: string): string {
   // 6. Headers (# Title, ## Title, ### Title) -> <b>Title</b>
   formatted = formatted.replace(/^#{1,6}\s+(.+)$/gm, "\n<b>$1</b>\n");
 
-  // 7. Bold: **text** -> <b>text</b>
+  // 7. Bold + Italic: ***text*** -> <b><i>text</i></b>
+  formatted = formatted.replace(/\*\*\*([^\n*]+?)\*\*\*/g, "<b><i>$1</i></b>");
+
+  // 8. Bold: **text** -> <b>text</b>
   formatted = formatted.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
 
-  // 8. Underline: __text__ -> <u>text</u>
+  // 9. Underline: __text__ -> <u>text</u>
   formatted = formatted.replace(/__(.+?)__/g, "<u>$1</u>");
 
-  // 9. Italic: *text* or _text_ -> <i>text</i>
+  // 10. Italic: *text* or _text_ -> <i>text</i>
   formatted = formatted.replace(/(?<!\w)\*([^*\n]+)\*(?!\w)/g, "<i>$1</i>");
   formatted = formatted.replace(/(?<!\w)_([^_\n]+)_(?!\w)/g, "<i>$1</i>");
 
-  // 10. Strikethrough: ~~text~~ -> <s>text</s>
+  // 11. Strikethrough: ~~text~~ -> <s>text</s>
   formatted = formatted.replace(/~~(.+?)~~/g, "<s>$1</s>");
 
-  // 11. Markdown Links: [text](https://...) -> <a href="...">text</a>
-  formatted = formatted.replace(/\[([^\]]+)\]\((https?:\/\/[^\s\)]+)\)/g, '<a href="$2">$1</a>');
+  // 12. Restore Markdown Links and bare URLs
+  formatted = formatted.replace(/\[([^\]]+)\]\(§§§URL(\d+)§§§\)/g, (_, label, idx) => {
+    const url = protectedUrls[Number(idx)] || "";
+    return `<a href="${url}">${label}</a>`;
+  });
+  formatted = formatted.replace(/§§§URL(\d+)§§§/g, (_, idx) => {
+    return protectedUrls[Number(idx)] || "";
+  });
 
-  // 12. Bullet lists: "- item" or "* item" -> "• item"
+  // 13. Bullet lists: "- item" or "* item" -> "• item"
   formatted = formatted.replace(/^[\*\-]\s+(.+)$/gm, "• $1");
 
-  // 13. Numbered lists: "1. item" -> "<b>1.</b> item"
+  // 14. Numbered lists: "1. item" -> "<b>1.</b> item"
   formatted = formatted.replace(/^(\d+)\.\s+(.+)$/gm, "<b>$1.</b> $2");
 
-  // 14. Clean up any leftover unclosed raw asterisks
+  // 15. Clean up any leftover unclosed raw asterisks
   formatted = formatted.replace(/\*\*/g, "");
 
-  // 15. Restore inline code
+  // 16. Restore inline code
   formatted = formatted.replace(/§§§IC(\d+)§§§/g, (_, idx) => {
     return inlineCodes[Number(idx)] || "";
   });
 
-  // 16. Restore code blocks
+  // 17. Restore code blocks
   formatted = formatted.replace(/§§§CB(\d+)§§§/g, (_, idx) => {
     return codeBlocks[Number(idx)] || "";
   });
 
-  // 17. Restore preserved HTML tags
+  // 18. Restore preserved HTML tags
   formatted = formatted.replace(/§§§HT(\d+)§§§/g, (_, idx) => {
     return htmlTags[Number(idx)] || "";
   });
@@ -292,17 +415,8 @@ export function markdownToTelegramHtml(markdown: string): string {
   // Clean excessive blank lines
   formatted = formatted.replace(/\n{3,}/g, "\n\n");
 
-  // Auto-balance tags to prevent Telegram parser 400 errors
-  const tagsToBalance = ["b", "i", "s", "u", "code", "pre", "blockquote", "tg-spoiler", "a"];
-  for (const tag of tagsToBalance) {
-    const openCount = (formatted.match(new RegExp(`<${tag}(?:\\s+[^>]*)?>`, "gi")) || []).length;
-    const closeCount = (formatted.match(new RegExp(`</${tag}>`, "gi")) || []).length;
-    if (openCount > closeCount) {
-      formatted += `</${tag}>`.repeat(openCount - closeCount);
-    }
-  }
-
-  return formatted.trim();
+  // Auto-balance and enforce valid LIFO nesting of Telegram HTML tags
+  return balanceTelegramHtmlTags(formatted).trim();
 }
 
 export function escapeHtml(text: string): string {
@@ -312,8 +426,6 @@ export function escapeHtml(text: string): string {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
 }
-
-import { InlineKeyboard } from "grammy";
 
 /**
  * بررسی اینکه آیا متن پاسخ نیازمند دکمه کپی است یا خیر:
@@ -377,5 +489,3 @@ export function safeCallbackData(data: string, maxBytes = 64): string {
   if (buf.length <= maxBytes) return data;
   return buf.subarray(0, maxBytes).toString("utf-8");
 }
-
-

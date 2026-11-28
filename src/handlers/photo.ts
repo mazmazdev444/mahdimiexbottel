@@ -2,7 +2,7 @@ import { Context } from "grammy";
 import { askGemini } from "../services/ai";
 import { CONFIG } from "../config";
 import { markdownToTelegramHtml } from "../utils/formatter";
-import { withTyping, sendSafeMessage, logHtmlFallback } from "../utils/chunker";
+import { withThinkingIndicator } from "../utils/thinkingIndicator";
 import { formatQuotaFooter, checkAndConsumeQuota, getQuotaExceededMessage } from "../db";
 import {
   downloadTelegramPhotoAsBase64,
@@ -86,50 +86,40 @@ export async function handlePhotoMessage(ctx: Context) {
     caption = `[پیام ریپلای‌شده]: "${repliedInfo.repliedText}"\n\n[درخواست کاربر]: ${finalCaption}`;
   }
 
-  const statusMsg = await ctx.reply("👁️‍🗨️ <b>در حال دیدن و تحلیل هوشمند تصویر با مزمز... ⏳</b>", {
-    ...replyOpts,
-    parse_mode: "HTML",
-  });
+  await withThinkingIndicator(
+    {
+      ctx,
+      statusText: "👁️‍🗨️ <i>در حال دیدن و تحلیل هوشمند تصویر با مزمز... ⏳</i>",
+      replyParameters: replyOpts.reply_parameters,
+    },
+    async (indicator) => {
+      try {
+        const bestPhoto = photos[photos.length - 1];
+        const base64 = await downloadTelegramPhotoAsBase64(bestPhoto.file_id, ctx.api);
 
-  await withTyping(ctx, async () => {
-    try {
-      const bestPhoto = photos[photos.length - 1];
-      const base64 = await downloadTelegramPhotoAsBase64(bestPhoto.file_id, ctx.api);
-
-      if (!base64) {
-        await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, "❌ خطا در دانلود تصویر از تلگرام.");
-        return;
-      }
-
-      const rawAnalysis = await askGemini(userId, caption, base64, ctx);
-      if (!rawAnalysis || typeof rawAnalysis !== "string" || !rawAnalysis.trim()) {
-        await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, "⚠️ پاسخی از هوش مصنوعی برای تحلیل تصویر دریافت نشد.").catch(() => {});
-        return;
-      }
-      const analysis = markdownToTelegramHtml(rawAnalysis);
-      const finalMsg = `🖼️ <b>تحلیل هوشمند تصویر توسط مزمز:</b>\n\n${analysis}${formatQuotaFooter(userId)}`;
-
-      if (finalMsg.length <= 4000) {
-        try {
-          await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, finalMsg, {
-            parse_mode: "HTML",
-          });
-        } catch (e: any) {
-          logHtmlFallback(e, finalMsg.length, ctx.chat?.type);
-          await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, `🖼️ تحلیل هوشمند تصویر:\n\n${rawAnalysis}${formatQuotaFooter(userId)}`).catch(async () => {
-            await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, `🖼️ تحلیل هوشمند تصویر:\n\n${rawAnalysis}${formatQuotaFooter(userId)}`).catch(() => {});
-          });
+        if (!base64) {
+          await indicator.deliverStatus("❌ خطا در دانلود تصویر از تلگرام.");
+          return;
         }
-      } else {
-        await ctx.api.deleteMessage(ctx.chat!.id, statusMsg.message_id).catch(() => {});
-        await sendSafeMessage(ctx, finalMsg, {
-          ...replyOpts,
-          parse_mode: "HTML",
-        });
+
+        const rawAnalysis = await askGemini(userId, caption, base64, ctx);
+        if (!rawAnalysis || typeof rawAnalysis !== "string" || !rawAnalysis.trim()) {
+          await indicator.deliverStatus("⚠️ پاسخی از هوش مصنوعی برای تحلیل تصویر دریافت نشد.");
+          return;
+        }
+        const analysis = markdownToTelegramHtml(rawAnalysis);
+        const quotaFooter = formatQuotaFooter(userId);
+        const finalMsg = `🖼️ <b>تحلیل هوشمند تصویر توسط مزمز:</b>\n\n${analysis}${quotaFooter}`;
+
+        await indicator.deliverFinal(
+          finalMsg,
+          `🖼️ تحلیل هوشمند تصویر:\n\n${rawAnalysis}${quotaFooter}`,
+          { reply_parameters: replyOpts.reply_parameters }
+        );
+      } catch (err: any) {
+        console.error("Photo analysis error:", err);
+        await indicator.deliverStatus(`❌ خطا در تحلیل عکس: ${err.message || err}`);
       }
-    } catch (err: any) {
-      console.error("Photo analysis error:", err);
-      await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, `❌ خطا در تحلیل عکس: ${err.message || err}`).catch(() => {});
     }
-  });
+  );
 }

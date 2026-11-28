@@ -1,7 +1,7 @@
 import { Bot, Context } from "grammy";
 import { CONFIG } from "../config";
 import { checkAndConsumeQuota, getQuotaExceededMessage, getChatHistory, db } from "../db";
-import { sendSafeMessage } from "../utils/chunker";
+import { sendSafeMessage, withTyping } from "../utils/chunker";
 import { extractRepliedMessageContent } from "../utils/replyContext";
 import { isPersian } from "../services/ai";
 import { statelessAiCaller, wrapUntrustedContent } from "../services/statelessAi";
@@ -42,10 +42,12 @@ export async function handleSummaryCommand(ctx: Context): Promise<void> {
       wrapUntrustedContent("REPLIED_MESSAGE", contentToSummarize)
     );
 
-    const summary = await statelessAiCaller.call({
-      prompt,
-      systemInstruction: "شما متخصص خلاصه‌سازی متون به زبان فارسی هستید. مستقیماً خلاصه نکات کلیدی را بدون حاشیه ارائه دهید.",
-    });
+    const summary = await withTyping(ctx, () =>
+      statelessAiCaller.call({
+        prompt,
+        systemInstruction: "شما متخصص خلاصه‌سازی متون به زبان فارسی هستید. مستقیماً خلاصه نکات کلیدی را بدون حاشیه ارائه دهید.",
+      })
+    );
 
     await sendSafeMessage(ctx, summary);
     return;
@@ -104,10 +106,12 @@ export async function handleSummaryCommand(ctx: Context): Promise<void> {
     wrapUntrustedContent("CHAT_TRANSCRIPT", transcript)
   );
 
-  const summary = await statelessAiCaller.call({
-    prompt,
-    systemInstruction: "شما خلاصه‌ساز مکالمات به زبان فارسی هستید. گزارش موجز و حرفه‌ای ارائه دهید.",
-  });
+  const summary = await withTyping(ctx, () =>
+    statelessAiCaller.call({
+      prompt,
+      systemInstruction: "شما خلاصه‌ساز مکالمات به زبان فارسی هستید. گزارش موجز و حرفه‌ای ارائه دهید.",
+    })
+  );
 
   await sendSafeMessage(ctx, summary);
 }
@@ -179,10 +183,12 @@ export async function handleTranslateCommand(ctx: Context): Promise<void> {
     wrapUntrustedContent("TEXT_TO_TRANSLATE", textToTranslate)
   );
 
-  const translation = await statelessAiCaller.call({
-    prompt,
-    systemInstruction: `You are an expert bilingual Persian-English translator. Provide clean, natural, and idiomatic translations. Output only the translation.`,
-  });
+  const translation = await withTyping(ctx, () =>
+    statelessAiCaller.call({
+      prompt,
+      systemInstruction: `You are an expert bilingual Persian-English translator. Provide clean, natural, and idiomatic translations. Output only the translation.`,
+    })
+  );
 
   await sendSafeMessage(ctx, translation);
 }
@@ -230,10 +236,12 @@ export async function handleExplainCommand(ctx: Context): Promise<void> {
     wrapUntrustedContent("TEXT_TO_EXPLAIN", textToExplain)
   );
 
-  const explanation = await statelessAiCaller.call({
-    prompt,
-    systemInstruction: "شما یک معلم صبور و دانا هستید. مفاهیم را ساده، صریح و بدون اصطلاحات پیچیده به زبان فارسی توضیح می‌دهید.",
-  });
+  const explanation = await withTyping(ctx, () =>
+    statelessAiCaller.call({
+      prompt,
+      systemInstruction: "شما یک معلم صبور و دانا هستید. مفاهیم را ساده، صریح و بدون اصطلاحات پیچیده به زبان فارسی توضیح می‌دهید.",
+    })
+  );
 
   await sendSafeMessage(ctx, explanation);
 }
@@ -284,10 +292,12 @@ export async function handleProofreadCommand(ctx: Context): Promise<void> {
     wrapUntrustedContent("TEXT_TO_PROOFREAD", textToProofread)
   );
 
-  const corrected = await statelessAiCaller.call({
-    prompt,
-    systemInstruction: "شما ویراستار زبان و ادبیات هستید. خطاها را تصحیح کرده و صرفاً متن ویرایش‌شده نهایی را بازمی‌گردانید.",
-  });
+  const corrected = await withTyping(ctx, () =>
+    statelessAiCaller.call({
+      prompt,
+      systemInstruction: "شما ویراستار زبان و ادبیات هستید. خطاها را تصحیح کرده و صرفاً متن ویرایش‌شده نهایی را بازمی‌گردانید.",
+    })
+  );
 
   await sendSafeMessage(ctx, corrected);
 }

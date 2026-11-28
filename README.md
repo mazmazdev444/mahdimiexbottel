@@ -16,7 +16,7 @@
 [![Framework](https://img.shields.io/badge/Framework-grammY%20v1.34+-2ea44f?logo=telegram)](https://grammy.dev/)
 [![Database](https://img.shields.io/badge/Database-SQLite%20(bun:sqlite)-003B57?logo=sqlite)](https://bun.sh/docs/api/sqlite)
 [![AI Engine](https://img.shields.io/badge/AI%20Engine-Google%20Gemini%20API-4285F4?logo=google)](https://ai.google.dev/)
-[![Tests](https://img.shields.io/badge/Tests-309%20Passed-brightgreen)](https://bun.sh/docs/cli/test)
+[![Tests](https://img.shields.io/badge/Tests-323%20Passed-brightgreen)](https://bun.sh/docs/cli/test)
 
 </div>
 
@@ -33,7 +33,7 @@
 ### 🧠 1. Multimodal Conversational AI & Vision
 - **High-Speed Gemini Integration:** Powered by default by Google's latest Flash series models for ultra-low latency and natural multilingual understanding (Persian, English, etc.).
 - **Split Persona & RTL-Safe Emoticon Policy:** Separate user and admin-only personas in colloquial everyday Persian, banning graphical emojis and HTML/RTL-breaking symbols in favor of sparse plain-text emoticons (`:))`, `XD`, `:|`) strictly in casual banter.
-- **Live Streaming Responses:** Real-time token streaming in private chats for an immediate, fluid response experience with automatic Markdown formatting.
+- **Live Streaming & Draft Thinking Indicator:** Real-time token streaming and monotonic `Thinking... Xs` feedback with persistent `typing` action, native Telegram `sendMessageDraft` support in private chats (with automatic status-message fallback), and crash-proof LIFO HTML/4096-char splitting.
 - **Multimodal Visual Intelligence (Vision):** Direct photo uploads and reply-to-photo analysis, supporting OCR text extraction, visual reasoning, chart understanding, and scene explanation.
 - **Deep Telegram Context Awareness:** Seamlessly digests replied messages, native Telegram quotes (API 7.0+), channel/group forward headers, and sticker emojis.
 - **Smart Wake-Word & Group Mentions:** Reacts when directly invoked ("مزمز", @bot username, or direct reply), maintaining respectful silence during unrelated group conversations.

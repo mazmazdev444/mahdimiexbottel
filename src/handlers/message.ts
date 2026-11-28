@@ -9,8 +9,9 @@ import { getCryptoPrices } from "../services/crypto";
 import { getDollarAndGoldReport } from "../services/currency";
 import { addTask, incrementStat, checkAndConsumeQuota, formatQuotaFooter, getQuotaExceededMessage, getAllGroups, db, getSetting, setSetting, setGroupStatus } from "../db";
 import { CONFIG, updateGeminiApiKey, sanitizeApiKey } from "../config";
-import { sendSafeMessage, withTyping, logHtmlFallback } from "../utils/chunker";
+import { sendSafeMessage, withTyping } from "../utils/chunker";
 import { markdownToTelegramHtml, escapeHtml } from "../utils/formatter";
+import { ThinkingIndicator, withThinkingIndicator } from "../utils/thinkingIndicator";
 import { getSmartReaction } from "../utils/reactions";
 import {
   formatReplyContext,
@@ -473,30 +474,26 @@ export async function handleTextMessage(ctx: Context) {
     const historyFormatted = rows.reverse().map((r, i) => `${i + 1}. ${formatGroupHistoryTurn(r.first_name || r.username || "کاربر", r.username, r.user_id, r.text)}`).join("\n");
     const summaryPrompt = `این ۵۰ پیام اخیر ارسالی در گروه است:\n\n${historyFormatted}\n\nلطفاً یک خلاصه جذاب، فوق‌العاده مرتب، دسته‌بندی‌شده و خوانا از موضوعات مطرح‌شده، سوالات و تصمیمات به زبان فارسی ارائه بده.`;
 
-    const statusMsg = await ctx.reply("📋 <i>در حال مطالعه و خلاصه‌سازی پیام‌های اخیر گروه... ⏳</i>", {
-      ...replyOpts,
-      parse_mode: "HTML",
-    });
-
-    const rawSummary = await withTyping(ctx, () => askGemini(userId, summaryPrompt, undefined, ctx));
-    if (!rawSummary || typeof rawSummary !== "string" || !rawSummary.trim()) {
-      if (statusMsg && ctx.api?.editMessageText && ctx.chat) {
-        await ctx.api.editMessageText(ctx.chat.id, statusMsg.message_id, "⚠️ پاسخی برای خلاصه کردن پیام‌ها دریافت نشد.").catch(() => {});
+    await withThinkingIndicator(
+      {
+        ctx,
+        statusText: "📋 <i>در حال مطالعه و خلاصه‌سازی پیام‌های اخیر گروه... ⏳</i>",
+        replyParameters: replyOpts.reply_parameters,
+      },
+      async (indicator) => {
+        const rawSummary = await askGemini(userId, summaryPrompt, undefined, ctx);
+        if (!rawSummary || typeof rawSummary !== "string" || !rawSummary.trim()) {
+          await indicator.deliverStatus("⚠️ پاسخی برای خلاصه کردن پیام‌ها دریافت نشد.");
+          return;
+        }
+        const formattedSummary = markdownToTelegramHtml(rawSummary);
+        await indicator.deliverFinal(
+          `📑 <b>خلاصه پیام‌های اخیر گروه:</b>\n\n${formattedSummary}`,
+          `📑 خلاصه پیام‌های اخیر گروه:\n\n${rawSummary}`,
+          { reply_parameters: replyOpts.reply_parameters }
+        );
       }
-      return;
-    }
-    const formattedSummary = markdownToTelegramHtml(rawSummary);
-
-    try {
-      await ctx.api.editMessageText(ctx.chat.id, statusMsg.message_id, `📑 <b>خلاصه پیام‌های اخیر گروه:</b>\n\n${formattedSummary}`, {
-        parse_mode: "HTML",
-      });
-    } catch {
-      await ctx.reply(`📑 <b>خلاصه پیام‌های اخیر گروه:</b>\n\n${formattedSummary}`, {
-        ...replyOpts,
-        parse_mode: "HTML",
-      });
-    }
+    );
     return;
   }
 
@@ -661,24 +658,22 @@ export async function handleTextMessage(ctx: Context) {
   // 8. خواندن و تحلیل لینک‌های اینترنتی
   if (isGeneralWebUrl(text)) {
     incrementStat("links_analyzed");
-    const statusMsg = await ctx.reply("🌐 <b>در حال دریافت محتوای صفحه و تحلیل عمیق با هوش مصنوعی... ⏳</b>", {
-      ...replyOpts,
-      parse_mode: "HTML",
-    });
-    const analysis = await withTyping(ctx, () => fetchAndAnalyzeLink(userId, text));
-    const formattedAnalysis = markdownToTelegramHtml(analysis);
-    const finalMsg = `${formattedAnalysis}${formatQuotaFooter(userId)}`;
-    if (finalMsg.length <= 4000) {
-      try {
-        await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, finalMsg, { parse_mode: "HTML" });
-      } catch (err: any) {
-        logHtmlFallback(err, finalMsg.length, ctx.chat?.type);
-        await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, finalMsg).catch(() => {});
+    await withThinkingIndicator(
+      {
+        ctx,
+        statusText: "🌐 <b>در حال دریافت محتوای صفحه و تحلیل عمیق با هوش مصنوعی... ⏳</b>",
+        replyParameters: replyOpts.reply_parameters,
+      },
+      async (indicator) => {
+        const analysis = await fetchAndAnalyzeLink(userId, text);
+        const formattedAnalysis = markdownToTelegramHtml(analysis);
+        const quotaFooter = formatQuotaFooter(userId);
+        const finalMsg = `${formattedAnalysis}${quotaFooter}`;
+        await indicator.deliverFinal(finalMsg, `${analysis}${quotaFooter}`, {
+          reply_parameters: replyOpts.reply_parameters,
+        });
       }
-    } else {
-      await ctx.api.deleteMessage(ctx.chat!.id, statusMsg.message_id).catch(() => {});
-      await sendSafeMessage(ctx, finalMsg, { ...replyOpts, parse_mode: "HTML" });
-    }
+    );
     return;
   }
 
@@ -693,25 +688,23 @@ export async function handleTextMessage(ctx: Context) {
     lower.includes("antutu")
   ) {
     incrementStat("benchmarks_queried");
-    const statusMsg = await ctx.reply("⚡ <b>در حال استعلام جدیدترین داده‌های بنچمارک... ⏳</b>", {
-      ...replyOpts,
-      parse_mode: "HTML",
-    });
     const query = text.replace(/بنچمارک|benchmark/gi, "").trim() || "all";
-    const result = await withTyping(ctx, () => queryBenchmark(userId, query));
-    const formattedResult = markdownToTelegramHtml(result);
-    const finalMsg = `${formattedResult}${formatQuotaFooter(userId)}`;
-    if (finalMsg.length <= 4000) {
-      try {
-        await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, finalMsg, { parse_mode: "HTML" });
-      } catch (err: any) {
-        logHtmlFallback(err, finalMsg.length, ctx.chat?.type);
-        await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, finalMsg).catch(() => {});
+    await withThinkingIndicator(
+      {
+        ctx,
+        statusText: "⚡ <b>در حال استعلام جدیدترین داده‌های بنچمارک... ⏳</b>",
+        replyParameters: replyOpts.reply_parameters,
+      },
+      async (indicator) => {
+        const result = await queryBenchmark(userId, query);
+        const formattedResult = markdownToTelegramHtml(result);
+        const quotaFooter = formatQuotaFooter(userId);
+        const finalMsg = `${formattedResult}${quotaFooter}`;
+        await indicator.deliverFinal(finalMsg, `${result}${quotaFooter}`, {
+          reply_parameters: replyOpts.reply_parameters,
+        });
       }
-    } else {
-      await ctx.api.deleteMessage(ctx.chat!.id, statusMsg.message_id).catch(() => {});
-      await sendSafeMessage(ctx, finalMsg, { ...replyOpts, parse_mode: "HTML" });
-    }
+    );
     return;
   }
 
@@ -860,13 +853,7 @@ export async function handleTextMessage(ctx: Context) {
     (ctx.message as any)?.forward_date
   );
 
-  let statusMsg: any = null;
-  let timer: any = null;
-  let pendingStreamTimer: any = null;
-  let isDone = false;
-  let isStreaming = false;
   const isPrivate = !isGroup;
-  const timerInterval = isPrivate ? 1000 : 5000;
 
   const statusText = hasRepliedPhoto
     ? "👁️‍🗨️ <i>در حال مشاهده تصویر ریپلای‌شده و تدوین پاسخ... ⏳</i>"
@@ -874,57 +861,26 @@ export async function handleTextMessage(ctx: Context) {
     ? "📖 <i>در حال خواندن و تحلیل پیام فوروارد شده... ⏳</i>"
     : "💭 <i>در حال تفکر و تدوین پاسخ هوشمند... ⏳</i>";
 
+  const indicator = new ThinkingIndicator({
+    ctx,
+    statusText,
+    replyParameters: replyOpts.reply_parameters,
+    signal: controller.signal,
+  });
+
   const abortHandler = () => {
-    isDone = true;
-    if (pendingStreamTimer) {
-      clearTimeout(pendingStreamTimer);
-      pendingStreamTimer = null;
-    }
-    if (timer) {
-      clearInterval(timer);
-      timer = null;
-    }
-    if (statusMsg && ctx.api?.editMessageText && ctx.chat) {
-      ctx.api.editMessageText(ctx.chat.id, statusMsg.message_id, "⛔ متوقف شد").catch(() => {});
-    }
+    void indicator.deliverStatus("⛔ متوقف شد");
   };
 
   try {
-    statusMsg = await ctx.reply(statusText, {
-      ...replyOpts,
-      parse_mode: "HTML",
-    });
+    await indicator.start();
 
     if (controller.signal.aborted) {
-      isDone = true;
-      if (statusMsg && ctx.api?.editMessageText && ctx.chat) {
-        await ctx.api.editMessageText(ctx.chat.id, statusMsg.message_id, "⛔ متوقف شد").catch(() => {});
-      }
+      await indicator.deliverStatus("⛔ متوقف شد");
       return;
     }
 
     controller.signal.addEventListener("abort", abortHandler, { once: true });
-
-    let elapsed = 0;
-    timer = setInterval(async () => {
-      elapsed += isPrivate ? 1 : 5;
-      if (isDone || isStreaming || controller.signal.aborted || !ctx.chat || !statusMsg) {
-        if (isDone || controller.signal.aborted || isStreaming) {
-          if (timer) clearInterval(timer);
-        }
-        return;
-      }
-      try {
-        await ctx.api.editMessageText(
-          ctx.chat.id,
-          statusMsg.message_id,
-          `${statusText} ${elapsed}s`,
-          { parse_mode: "HTML" }
-        );
-      } catch {
-        // Ignore edit errors (e.g. rate limits or network issues)
-      }
-    }, timerInterval);
 
     // دانلود عکس در صورت وجود عکس در پیام ریپلای‌شده
     let imageBase64: string | undefined = undefined;
@@ -961,176 +917,48 @@ export async function handleTextMessage(ctx: Context) {
       promptToSend += `\n[کانتکست گروه: عنوان="${ctx.chat.title || "گروه"}" | شناسه عددی چت (chat_id)=${ctx.chat.id}]`;
     }
 
-    let latestStreamText = "";
-    let lastStreamEditTime = 0;
-    let isStreamEditing = false;
-    let lastEditedStreamText = "";
-
-    const performStreamEdit = async () => {
-      if (isDone || controller.signal.aborted || !statusMsg || !ctx.chat || isStreamEditing) {
-        return;
-      }
-
-      const textToEdit = latestStreamText;
-      if (!textToEdit || textToEdit === lastEditedStreamText) {
-        return;
-      }
-
-      const truncated = textToEdit.length > 3500 ? textToEdit.slice(0, 3500) : textToEdit;
-      const content = `${truncated}▌`;
-
-      isStreamEditing = true;
-      lastStreamEditTime = Date.now();
-      lastEditedStreamText = textToEdit;
-
-      try {
-        await ctx.api.editMessageText(
-          ctx.chat.id,
-          statusMsg.message_id,
-          content
-        );
-      } catch {
-        // Ignore "message is not modified" and any edit error
-      } finally {
-        isStreamEditing = false;
-        if (!isDone && !controller.signal.aborted && latestStreamText !== lastEditedStreamText && !pendingStreamTimer) {
-          const remaining = 1500 - (Date.now() - lastStreamEditTime);
-          pendingStreamTimer = setTimeout(() => {
-            pendingStreamTimer = null;
-            performStreamEdit();
-          }, Math.max(0, remaining));
-        }
-      }
-    };
-
-    const scheduleStreamEdit = () => {
-      if (isDone || controller.signal.aborted || !statusMsg || !ctx.chat) return;
-
-      const now = Date.now();
-      const timeSinceLastEdit = now - lastStreamEditTime;
-
-      if (timeSinceLastEdit >= 1500 && !isStreamEditing) {
-        performStreamEdit();
-      } else if (!pendingStreamTimer) {
-        const delay = Math.max(0, 1500 - timeSinceLastEdit);
-        pendingStreamTimer = setTimeout(() => {
-          pendingStreamTimer = null;
-          performStreamEdit();
-        }, delay);
-      }
-    };
-
     const onChunk = (_chunk: string, accumulated: string) => {
-      if (isDone || controller.signal.aborted) return;
-      if (!isStreaming) {
-        isStreaming = true;
-        if (timer) {
-          clearInterval(timer);
-          timer = null;
-        }
-      }
-      latestStreamText = accumulated;
-      scheduleStreamEdit();
+      indicator.updateStream(accumulated);
     };
 
-    let rawResponse: string;
-    if (isPrivate) {
-      rawResponse = await withTyping(ctx, () =>
-        askGeminiStream(userId, promptToSend, imageBase64, ctx, controller.signal, onChunk)
-      );
-    } else {
-      rawResponse = await withTyping(ctx, () =>
-        askGemini(userId, promptToSend, imageBase64, ctx, controller.signal)
-      );
-    }
+    const rawResponse = isPrivate
+      ? await askGeminiStream(userId, promptToSend, imageBase64, ctx, controller.signal, onChunk)
+      : await askGemini(userId, promptToSend, imageBase64, ctx, controller.signal);
 
-    isDone = true;
     controller.signal.removeEventListener("abort", abortHandler);
-    if (pendingStreamTimer) {
-      clearTimeout(pendingStreamTimer);
-      pendingStreamTimer = null;
-    }
-    if (timer) {
-      clearInterval(timer);
-      timer = null;
-    }
 
     if (controller.signal.aborted || rawResponse === STOPPED_RESULT) {
-      if (statusMsg && ctx.api?.editMessageText && ctx.chat) {
-        await ctx.api.editMessageText(ctx.chat.id, statusMsg.message_id, "⛔ متوقف شد").catch(() => {});
-      }
+      await indicator.deliverStatus("⛔ متوقف شد");
       return;
     }
 
     // Empty response guard: verify response exists and is not empty before sending reply to Telegram
     if (!rawResponse || typeof rawResponse !== "string" || !rawResponse.trim()) {
-      if (statusMsg && ctx.api?.editMessageText && ctx.chat) {
-        await ctx.api.editMessageText(
-          ctx.chat.id,
-          statusMsg.message_id,
-          "⚠️ پاسخی از سرور هوش مصنوعی دریافت نشد یا پاسخ خالی بود. لطفاً مجدداً سوال خود را ارسال فرمایید."
-        ).catch(() => {});
-      }
+      await indicator.deliverStatus(
+        "⚠️ پاسخی از سرور هوش مصنوعی دریافت نشد یا پاسخ خالی بود. لطفاً مجدداً سوال خود را ارسال فرمایید."
+      );
       return;
     }
 
     const formattedResponse = markdownToTelegramHtml(rawResponse);
     const customFooter = getSetting("custom_footer");
     const footerStr = customFooter ? `\n\n${customFooter}` : "";
-    const finalResponse = `${formattedResponse}${footerStr}${formatQuotaFooter(userId)}`;
+    const quotaFooter = formatQuotaFooter(userId);
+    const finalResponse = `${formattedResponse}${footerStr}${quotaFooter}`;
 
-    if (finalResponse.length <= 4000) {
-      try {
-        await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, finalResponse, {
-          parse_mode: "HTML",
-        });
-      } catch (e: any) {
-        logHtmlFallback(e, finalResponse.length, ctx.chat?.type);
-        try {
-          await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, `${rawResponse}${formatQuotaFooter(userId)}`);
-        } catch {
-          await sendSafeMessage(ctx, finalResponse, {
-            ...replyOpts,
-            parse_mode: "HTML",
-          }).catch(() => {});
-        }
-      }
-    } else {
-      await ctx.api.deleteMessage(ctx.chat!.id, statusMsg.message_id).catch(() => {});
-      await sendSafeMessage(ctx, finalResponse, {
-        ...replyOpts,
-        parse_mode: "HTML",
-      });
-    }
+    await indicator.deliverFinal(finalResponse, `${rawResponse}${quotaFooter}`, {
+      reply_parameters: replyOpts.reply_parameters,
+    });
   } catch (err: any) {
-    isDone = true;
     controller.signal.removeEventListener("abort", abortHandler);
-    if (pendingStreamTimer) {
-      clearTimeout(pendingStreamTimer);
-      pendingStreamTimer = null;
-    }
-    if (timer) {
-      clearInterval(timer);
-      timer = null;
-    }
     if (controller.signal.aborted) {
-      if (statusMsg && ctx.api?.editMessageText && ctx.chat) {
-        await ctx.api.editMessageText(ctx.chat.id, statusMsg.message_id, "⛔ متوقف شد").catch(() => {});
-      }
+      await indicator.deliverStatus("⛔ متوقف شد");
       return;
     }
     throw err;
   } finally {
-    isDone = true;
     controller.signal.removeEventListener("abort", abortHandler);
-    if (pendingStreamTimer) {
-      clearTimeout(pendingStreamTimer);
-      pendingStreamTimer = null;
-    }
-    if (timer) {
-      clearInterval(timer);
-      timer = null;
-    }
+    await indicator.stop();
     if (chatId !== undefined && runningTasks.get(chatId) === taskEntry) {
       runningTasks.delete(chatId);
     }

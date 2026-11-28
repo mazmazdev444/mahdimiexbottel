@@ -231,5 +231,60 @@ describe("chunker utils", () => {
         console.warn = origWarn;
       }
     });
+
+    it("sendSafeMessage plain-text fallback strips HTML tags so user sees clean readable text", async () => {
+      const sentTexts: string[] = [];
+      const origWarn = console.warn;
+      console.warn = () => {};
+      try {
+        const fakeCtx: any = {
+          chat: { id: 123, type: "private" },
+          message: { message_id: 1 },
+          reply: async (text: string, opts: any) => {
+            sentTexts.push(text);
+            if (opts?.parse_mode === "HTML") {
+              throw new Error("Bad Request: can't parse entities");
+            }
+            return { message_id: 2 };
+          },
+        };
+
+        await sendSafeMessage(fakeCtx, "**سلام** `کد`", { parse_mode: "HTML" });
+        expect(sentTexts.length).toBe(2);
+        expect(sentTexts[1]).toBe("سلام کد");
+      } finally {
+        console.warn = origWarn;
+      }
+    });
+  });
+
+  describe("4096-char splitting & HTML token/LIFO safety", () => {
+    it("splits >4096-char HTML messages with open nested tags into <=4096 chunks in strict LIFO order", () => {
+      const longInner = ("خط آزمایشی فارسی و English mixed text line.\n").repeat(120);
+      const html = `<blockquote><b>${longInner}</b></blockquote>`;
+      expect(html.length).toBeGreaterThan(4096);
+
+      const chunks = splitMessage(html, 4096);
+      expect(chunks.length).toBeGreaterThanOrEqual(2);
+
+      for (const chunk of chunks) {
+        expect(chunk.length).toBeLessThanOrEqual(4096);
+        expect(chunk.startsWith("<blockquote><b>")).toBe(true);
+        expect(chunk.endsWith("</b></blockquote>")).toBe(true);
+      }
+    });
+
+    it("never splits inside an HTML opening tag attribute such as <a href='...'> or <pre><code class='...'>", () => {
+      const prefix = "A".repeat(45);
+      const html = `${prefix} <a href="https://example.com/very/long/url">Link Text Here</a> trailing words`;
+      const chunks = splitMessage(html, 60);
+      expect(chunks.length).toBeGreaterThanOrEqual(2);
+      for (const chunk of chunks) {
+        // Every `<` must be matched by `>` inside the same chunk
+        const opens = (chunk.match(/</g) || []).length;
+        const closes = (chunk.match(/>/g) || []).length;
+        expect(opens).toBe(closes);
+      }
+    });
   });
 });

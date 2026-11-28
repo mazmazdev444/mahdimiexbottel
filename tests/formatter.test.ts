@@ -1,5 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { markdownToTelegramHtml, escapeHtml, cleanLatexToUnicode } from "../src/utils/formatter";
+import {
+  markdownToTelegramHtml,
+  escapeHtml,
+  cleanLatexToUnicode,
+  balanceTelegramHtmlTags,
+  stripHtmlForPlainFallback,
+} from "../src/utils/formatter";
 
 describe("formatter utils", () => {
   describe("escapeHtml", () => {
@@ -237,6 +243,52 @@ describe("formatter utils", () => {
         const html = markdownToTelegramHtml(md);
         expect(html).toContain("<blockquote>text</blockquote>");
         expect(html).toContain("<blockquote expandable>more</blockquote>");
+      });
+    });
+
+    describe("Edge cases: nested formatting, unclosed backticks, Persian+English BiDi, URLs", () => {
+      it("handles bold+italic (***text***) and nested **bold *italic*** cleanly", () => {
+        expect(markdownToTelegramHtml("***خیلی مهم***")).toBe("<b><i>خیلی مهم</i></b>");
+        expect(markdownToTelegramHtml("**متن بولد با *ایتالیک* داخلش**")).toBe(
+          "<b>متن بولد با <i>ایتالیک</i> داخلش</b>"
+        );
+      });
+
+      it("resolves crossing tags into valid LIFO HTML via balanceTelegramHtmlTags", () => {
+        const crossed = "<b>bold <i>italic</b> still italic</i>";
+        expect(balanceTelegramHtmlTags(crossed)).toBe("<b>bold <i>italic</i></b><i> still italic</i>");
+
+        const strayClose = "<i>hello</b> world</i>";
+        expect(balanceTelegramHtmlTags(strayClose)).toBe("<i>hello world</i>");
+      });
+
+      it("keeps lone unclosed single backtick safe without crashing", () => {
+        const md = "این متغیر `myVar هنوز بسته نشده است";
+        const html = markdownToTelegramHtml(md);
+        expect(html).toContain("myVar");
+        expect(html).not.toContain("<code>");
+      });
+
+      it("supports double-backtick inline code spans", () => {
+        const md = "استفاده از ``const a = `test`;`` در کد";
+        expect(markdownToTelegramHtml(md)).toBe("استفاده از <code>const a = `test`;</code> در کد");
+      });
+
+      it("preserves Persian RTL + English LTR mixed lines, ZWNJ half-spaces, and underscores in URLs", () => {
+        const md =
+          "می‌خوای داکیومنت `get_user_id` رو ببینی؟ برو به https://example.com/api_v2/user_profile یا [مستندات **رسمی**](https://example.com/docs_fa/my_guide)";
+        const html = markdownToTelegramHtml(md);
+        expect(html).toContain("می\u200cخوای");
+        expect(html).toContain("<code>get_user_id</code>");
+        expect(html).toContain("https://example.com/api_v2/user_profile");
+        expect(html).toContain('<a href="https://example.com/docs_fa/my_guide">مستندات <b>رسمی</b></a>');
+        expect(html).not.toContain("https://example.com/api<i>v2");
+      });
+
+      it("stripHtmlForPlainFallback produces clean readable text without tags or entities", () => {
+        const html =
+          '<b>سلام</b> <a href="https://example.com">لینک</a> &amp; <code>x &lt; 5</code>';
+        expect(stripHtmlForPlainFallback(html)).toBe("سلام لینک (https://example.com) & x < 5");
       });
     });
   });

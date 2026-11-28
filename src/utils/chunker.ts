@@ -1,18 +1,91 @@
 import { Context } from "grammy";
-import { markdownToTelegramHtml } from "./formatter";
+import { markdownToTelegramHtml, stripHtmlForPlainFallback } from "./formatter";
+
+const CHUNK_HTML_TAG_REGEX =
+  /<(\/?)(b|strong|i|em|u|ins|s|strike|del|tg-spoiler|code|pre|blockquote|a|tg-emoji)(\s+[^>]*)?>/gi;
 
 /**
- * Splits text into Telegram-safe chunks (max 3800 characters)
- * preserving code blocks and line boundaries cleanly.
+ * Ensures split index never lands inside an HTML `<tag ...>` or `&entity;` token.
+ */
+function adjustSplitOutsideHtmlToken(text: string, splitIndex: number): number {
+  if (splitIndex <= 0 || splitIndex >= text.length) return splitIndex;
+
+  // Check if splitIndex is inside <...>
+  const prefix = text.slice(0, splitIndex);
+  const lastOpenBracket = prefix.lastIndexOf("<");
+  const lastCloseBracket = prefix.lastIndexOf(">");
+  if (lastOpenBracket > lastCloseBracket) {
+    if (lastOpenBracket > 0) {
+      return lastOpenBracket;
+    }
+    const nextClose = text.indexOf(">", splitIndex);
+    if (nextClose !== -1 && nextClose + 1 < text.length) {
+      return nextClose + 1;
+    }
+  }
+
+  // Check if splitIndex is inside &...;
+  const tailWindow = prefix.slice(Math.max(0, prefix.length - 12));
+  const lastAmp = tailWindow.lastIndexOf("&");
+  const lastSemi = tailWindow.lastIndexOf(";");
+  if (lastAmp !== -1 && lastAmp > lastSemi) {
+    const absAmp = Math.max(0, prefix.length - 12) + lastAmp;
+    const afterText = text.slice(splitIndex, Math.min(text.length, splitIndex + 12));
+    if (/^[a-zA-Z0-9#]+;/.test(afterText) && absAmp > 0) {
+      return absAmp;
+    }
+  }
+
+  return splitIndex;
+}
+
+/**
+ * Computes unclosed Telegram HTML tags in `chunk` as an ordered LIFO stack.
+ */
+function getOpenHtmlTagStack(
+  chunk: string
+): Array<{ tag: string; openTag: string; closeTag: string }> {
+  const stack: Array<{ tag: string; openTag: string; closeTag: string }> = [];
+  CHUNK_HTML_TAG_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = CHUNK_HTML_TAG_REGEX.exec(chunk)) !== null) {
+    const isClosing = match[1] === "/";
+    const tag = match[2].toLowerCase();
+    const attrs = match[3] || "";
+
+    if (!isClosing) {
+      stack.push({
+        tag,
+        openTag: attrs ? `<${tag}${attrs}>` : `<${tag}>`,
+        closeTag: `</${tag}>`,
+      });
+    } else {
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].tag === tag) {
+          stack.splice(i, 1);
+          break;
+        }
+      }
+    }
+  }
+  return stack;
+}
+
+/**
+ * Splits text into Telegram-safe chunks (max 3800 characters by default)
+ * preserving code blocks, HTML tag nesting (LIFO), HTML entities, and line boundaries cleanly.
  */
 export function splitMessage(text: string, maxLen = 3800): string[] {
-  if (text.length <= maxLen) return [text];
+  if (text.length <= maxLen && maxLen <= 4096) return [text];
 
+  // Reserve safety headroom for closing tags when callers request near-4096 limits
+  const effectiveMax = maxLen > 3950 ? 3900 : maxLen;
   const chunks: string[] = [];
   let remaining = text;
 
   while (remaining.length > 0) {
-    if (remaining.length <= maxLen) {
+    if (remaining.length <= maxLen && remaining.length <= 4096) {
       chunks.push(remaining);
       break;
     }
@@ -20,75 +93,56 @@ export function splitMessage(text: string, maxLen = 3800): string[] {
     let splitIndex = -1;
 
     // 1. Try splitting at double newline (paragraph boundary)
-    const pBreak = remaining.lastIndexOf("\n\n", maxLen);
-    if (pBreak > maxLen * 0.5) {
+    const pBreak = remaining.lastIndexOf("\n\n", effectiveMax);
+    if (pBreak > effectiveMax * 0.5) {
       splitIndex = pBreak;
     }
 
     // 2. Try splitting at single newline
     if (splitIndex === -1) {
-      const lBreak = remaining.lastIndexOf("\n", maxLen);
-      if (lBreak > maxLen * 0.4) {
+      const lBreak = remaining.lastIndexOf("\n", effectiveMax);
+      if (lBreak > effectiveMax * 0.4) {
         splitIndex = lBreak;
       }
     }
 
     // 3. Try splitting at space
     if (splitIndex === -1) {
-      const sBreak = remaining.lastIndexOf(" ", maxLen);
-      if (sBreak > maxLen * 0.3) {
+      const sBreak = remaining.lastIndexOf(" ", effectiveMax);
+      if (sBreak > effectiveMax * 0.3) {
         splitIndex = sBreak;
       }
     }
 
     // 4. Hard slice if no clean whitespace
     if (splitIndex === -1) {
-      splitIndex = maxLen;
+      splitIndex = effectiveMax;
+    }
+
+    splitIndex = adjustSplitOutsideHtmlToken(remaining, splitIndex);
+    if (splitIndex <= 0) {
+      splitIndex = effectiveMax;
     }
 
     let chunk = remaining.slice(0, splitIndex).trim();
     remaining = remaining.slice(splitIndex).trim();
 
-    // Preserve open code blocks across chunks
+    // Preserve open raw markdown code blocks across chunks
     const codeBlocks = (chunk.match(/```/g) || []).length;
     if (codeBlocks % 2 !== 0) {
       chunk += "\n```";
       remaining = "```\n" + remaining;
     }
 
-    // Preserve open HTML <pre><code class="language-..."> blocks across chunks
-    const openPres = (chunk.match(/<pre[^>]*>/gi) || []).length;
-    const closePres = (chunk.match(/<\/pre>/gi) || []).length;
-    if (openPres > closePres) {
-      const matchLang = chunk.match(/<pre><code(?:\s+class="language-([^"]*)")?>[\s\S]*?$/i);
-      const lang = matchLang && matchLang[1] ? matchLang[1] : "text";
-      chunk += "</code></pre>";
-      remaining = `<pre><code class="language-${lang}">` + remaining;
-    }
-
-    // Preserve open inline tags across chunks to avoid unclosed formatting
-    const inlineTags = ["b", "i", "s", "u", "code", "tg-spoiler"];
-    for (const tag of inlineTags) {
-      const openCount = (chunk.match(new RegExp(`<${tag}>`, "gi")) || []).length;
-      const closeCount = (chunk.match(new RegExp(`</${tag}>`, "gi")) || []).length;
-      if (openCount > closeCount) {
-        const diff = openCount - closeCount;
-        chunk += `</${tag}>`.repeat(diff);
-        remaining = `<${tag}>`.repeat(diff) + remaining;
+    // Preserve open Telegram HTML tags in strict LIFO order across chunk boundaries
+    const openStack = getOpenHtmlTagStack(chunk);
+    if (openStack.length > 0) {
+      for (let i = openStack.length - 1; i >= 0; i--) {
+        chunk += openStack[i].closeTag;
       }
-    }
-
-    // Preserve open HTML <blockquote> / <blockquote expandable> blocks across chunks
-    const openQuotes = (chunk.match(/<blockquote(?:\s+[^>]*)?>/gi) || []).length;
-    const closeQuotes = (chunk.match(/<\/blockquote>/gi) || []).length;
-    if (openQuotes > closeQuotes) {
-      const matches = [...chunk.matchAll(/<blockquote(\s+[^>]*)?>/gi)];
-      const lastMatch = matches[matches.length - 1];
-      const isExpandable = lastMatch ? /expandable/i.test(lastMatch[1] || "") : false;
-      const tagToReopen = isExpandable ? "<blockquote expandable>" : "<blockquote>";
-      chunk += "</blockquote>";
-      if (!remaining.startsWith("<blockquote")) {
-        remaining = tagToReopen + remaining;
+      if (remaining.length > 0) {
+        const reopenPrefix = openStack.map((t) => t.openTag).join("");
+        remaining = reopenPrefix + remaining;
       }
     }
 
@@ -107,6 +161,7 @@ export async function withTyping<T>(
   chatAction: "typing" | "upload_video" | "find_location" = "typing"
 ): Promise<T> {
   const sendAction = async () => {
+    if (typeof ctx.replyWithChatAction !== "function") return;
     try {
       await ctx.replyWithChatAction(chatAction);
     } catch {
@@ -114,7 +169,7 @@ export async function withTyping<T>(
     }
   };
   await sendAction();
-  const interval = setInterval(sendAction, 3000);
+  const interval = setInterval(sendAction, 4000);
   try {
     return await action();
   } finally {
@@ -135,7 +190,7 @@ export function logHtmlFallback(err: any, messageLength: number, chatType?: stri
 
 /**
  * Sends a message safely to Telegram, automatically splitting into multiple
- * messages if it exceeds Telegram limits.
+ * messages if it exceeds Telegram limits, with mandatory plain-text fallback.
  */
 export async function sendSafeMessage(
   ctx: Context,
@@ -144,23 +199,27 @@ export async function sendSafeMessage(
     parse_mode?: "HTML" | "Markdown" | "MarkdownV2";
     reply_markup?: any;
     reply_parameters?: any;
+    _preformattedHtml?: boolean;
   } = { parse_mode: "HTML" }
 ) {
   const isHtml = !options.parse_mode || options.parse_mode === "HTML";
-  const processedText = isHtml ? markdownToTelegramHtml(text) : text;
+  const processedText =
+    isHtml && !options._preformattedHtml ? markdownToTelegramHtml(text) : text;
   const chunks = splitMessage(processedText);
   const defaultReplyParams = ctx.message?.message_id
     ? { message_id: ctx.message.message_id, allow_sending_without_reply: true }
     : undefined;
   const replyParams = options.reply_parameters !== undefined ? options.reply_parameters : defaultReplyParams;
 
+  const { _preformattedHtml, ...cleanOptions } = options;
+
   for (let i = 0; i < chunks.length; i++) {
     const isFirst = i === 0;
     const isLast = i === chunks.length - 1;
     const opts: any = {
-      ...options,
-      parse_mode: isHtml ? "HTML" : options.parse_mode,
-      reply_markup: isLast ? options.reply_markup : undefined,
+      ...cleanOptions,
+      parse_mode: isHtml ? "HTML" : cleanOptions.parse_mode,
+      reply_markup: isLast ? cleanOptions.reply_markup : undefined,
       reply_parameters: isFirst ? replyParams : undefined,
     };
     try {
@@ -171,8 +230,9 @@ export async function sendSafeMessage(
       logHtmlFallback(err, chunks[i].length, ctx.chat?.type);
 
       const fallbackMarkup = isButtonError ? undefined : opts.reply_markup;
+      const plainChunk = isHtml ? stripHtmlForPlainFallback(chunks[i]) || chunks[i] : chunks[i];
       try {
-        await ctx.reply(chunks[i], {
+        await ctx.reply(plainChunk, {
           reply_markup: fallbackMarkup,
           reply_parameters: opts.reply_parameters,
           parse_mode: null as any,
@@ -182,7 +242,7 @@ export async function sendSafeMessage(
         // If fallback with reply_markup failed, retry once more completely stripped of reply_markup
         if (fallbackMarkup) {
           console.warn("Fallback with reply_markup failed, retrying plain text without markup:", fallbackErr?.message);
-          await ctx.reply(chunks[i], {
+          await ctx.reply(plainChunk, {
             reply_parameters: opts.reply_parameters,
             parse_mode: null as any,
             _rawText: true,
