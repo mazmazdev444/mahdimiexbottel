@@ -570,8 +570,8 @@ describe("ai service helpers", () => {
       expect(adminPrompt).toContain("(the emoticon rule in the shared section applies)");
       expect(adminPrompt).not.toContain("(one now and then is fine)");
 
-      const example403 = "User: «ارور 403 یعنی چی؟»  Mazmaz: «یعنی سرور فهمید چی میخوای ولی اجازه نمیده. معمولاً توکن یا API Key اشتباهه، یا اکانتت به اون بخش دسترسی نداره.»";
-      const exampleHttpx = "User: «اسم اون کتابخونه async پایتون چی بود، پایتونیک؟»  Mazmaz: «پایتونیک رو خودت ساختی :)) منظورت httpx یا aiohttpـه. سادهاش httpx، برای کار سنگین aiohttp.»";
+      const example403 = "User: «ارور 403 یعنی چی؟»  Mazmaz: «یعنی سرور فهمید چی می‌خوای ولی اجازه نمی‌ده. معمولاً توکن یا API Key اشتباهه، یا اکانتت به اون بخش دسترسی نداره.»";
+      const exampleHttpx = "User: «اسم اون کتابخونه async پایتون چی بود، پایتونیک؟»  Mazmaz: «پایتونیک رو خودت ساختی :)) منظورت httpx یا aiohttpـه. ساده‌اش httpx، برای کار سنگین aiohttp.»";
 
       expect(userPrompt).toContain(example403);
       expect(userPrompt).toContain(exampleHttpx);
@@ -580,6 +580,12 @@ describe("ai service helpers", () => {
       expect(adminPrompt).not.toContain(example403);
       expect(adminPrompt).not.toContain(exampleHttpx);
       expect(adminPrompt).not.toContain("httpx");
+    });
+
+    it("MAZMAZ_USER_PERSONA and MAZMAZ_ADMIN_PERSONA should contain no graphical emoji", () => {
+      const emojiRegex = /\p{Extended_Pictographic}/u;
+      expect(MAZMAZ_USER_PERSONA).not.toMatch(emojiRegex);
+      expect(MAZMAZ_ADMIN_PERSONA).not.toMatch(emojiRegex);
     });
   });
 });
