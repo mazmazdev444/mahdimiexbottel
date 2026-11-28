@@ -16,7 +16,7 @@
 [![Framework](https://img.shields.io/badge/Framework-grammY%20v1.34+-2ea44f?logo=telegram)](https://grammy.dev/)
 [![Database](https://img.shields.io/badge/Database-SQLite%20(bun:sqlite)-003B57?logo=sqlite)](https://bun.sh/docs/api/sqlite)
 [![AI Engine](https://img.shields.io/badge/AI%20Engine-Google%20Gemini%20API-4285F4?logo=google)](https://ai.google.dev/)
-[![Tests](https://img.shields.io/badge/Tests-270+%20Passed-brightgreen)](https://bun.sh/docs/cli/test)
+[![Tests](https://img.shields.io/badge/Tests-309%20Passed-brightgreen)](https://bun.sh/docs/cli/test)
 
 </div>
 
@@ -32,6 +32,7 @@
 
 ### 🧠 1. 多模态对话与计算机视觉 (Multimodal AI & Vision)
 - **Gemini 高速模型集成：** 默认采用 Google Flash 系列模型，实现极低延迟的高质量多语言问答。
+- **人设隔离与 RTL/HTML 安全颜文字规范：** 区分普通用户与管理员专属人设，禁止图形化 Emoji 及破坏波斯语 RTL 与 Telegram HTML 的符号，仅在轻松闲聊中限用单个纯文本颜文字（`:))`、`XD`、`:|`）。
 - **私聊实时流式输出 (Live Streaming)：** 在私聊中支持逐字流式打印，带来流畅自然的即时打字机交互体验。
 - **图像多模态视觉分析 (Vision)：** 支持直接发送图片或回复消息中的图片，进行 OCR 文字提取、图表解析及场景分析。
 - **Telegram 上下文深度解析：** 智能识别回复（Reply）、引用（Quote）、频道/社群转发来源及表情包含义。
